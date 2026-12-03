@@ -173,9 +173,13 @@ private:
     void AbortBRSSearch();
     void BRSWorkerThread();
     void CleanupBRSArtifacts();
-	void DetectStartupWads(int argc, char** argv);
+    void DetectStartupWads(int argc, char** argv);
+
+    void RenderFastMoveBRSDialog();
+    void StartFastMoveBRSSearch();
 
     bool m_showBRSDialog = false;
+    bool m_showFastMoveBRSDialog = false;
 
     // brs state
     std::vector<BRSTicItem> m_brsTics;
@@ -269,7 +273,7 @@ private:
     void RenderPlayerMovement();
     void RenderGeneralSection();
     
-    // native file dialog
+    // native file dialog for win32 and in-app dialog for other platforms
     std::string OpenNativeFileDialog(bool isSave);
     void LoadReplayFile();
     bool SaveReplayFile();
@@ -409,6 +413,75 @@ private:
     std::atomic<bool> m_abortBrute{false};
     std::atomic<bool> m_bruteSuccess{false};
     std::atomic<bool> m_bruteFinishedNotification{false};
+	
+    void RenderWallrunLabDialog();
+    std::vector<std::string> OpenMultipleCSVDialog();
+
+    bool m_showWallrunLabDialog = false;
+    bool m_wrShowAdvanced = false;
+    xdre::WallrunSearchParams m_wrParams{};
+    float m_wrTargetX = 0.0f;
+    float m_wrTargetY = 0.0f;
+    std::string m_wrLogText = "";
+    std::vector<xdre::WallrunChainCandidate> m_wrChains;
+    int m_wrSelectedChainIdx = 0;
+    int m_wrSortMode = 3; /* 0: score, 1: slides, 2: end speed, 3: net dist, 4: min X, 5: max X, 6: min Y, 7: max Y, 8: .000000 */
+
+    // fm bruteforce (wip)
+    std::vector<BRSTicItem> m_fmTics;
+    int m_selectedFMTic = -1;
+    int m_fmTargetTic = 0;
+    int m_fmAutoRangePreset = 3;
+    int m_fmThreads = 0;
+    BRSCheckItem m_fmChkSpeed, m_fmChkX, m_fmChkY, m_fmChkZ, m_fmChkMomX, m_fmChkMomY, m_fmChkAngle;
+    int m_fmChkAngleType = 3;
+    std::string m_fmStatusMessage = "";
+    std::string m_fmResultDetails = "";
+	
+#ifndef _WIN32
+    enum class FileDialogMode {
+        None,
+        LoadDemo,
+        SaveDemo,
+        LoadCSVMulti,
+        SaveCSV,
+        SelectFolder,
+        SelectConfig
+    };
+
+    struct FileDialogEntry {
+        std::string name;
+        bool isDir = false;
+        uintmax_t fileSize = 0;
+    };
+
+    struct NonWinFileDialog {
+        FileDialogMode mode = FileDialogMode::None;
+        bool openRequested = false;
+        bool showHidden = false;
+        bool showAllFiles = false;
+        bool showNewFolderInput = false;
+        bool pendingOverwriteConfirm = false;
+
+        std::string currentDir;
+        std::string pendingOverwritePath;
+        std::vector<FileDialogEntry> entries;
+        std::vector<std::string> selectedNames;
+        int lastClickedIdx = -1;
+
+        char pathInputBuf[MAX_PATH] = {};
+        char filenameBuf[MAX_PATH] = {};
+        char filterBuf[128] = {};
+        char newFolderBuf[128] = {};
+    };
+
+    NonWinFileDialog m_fileDialog;
+    std::vector<std::string> m_favoriteDirs;
+    void OpenNonWinFileDialog(FileDialogMode mode, const std::string& initialDir = "", const std::string& defaultFilename = "");
+    void RefreshNonWinFileDialog();
+    void ConfirmNonWinFileDialogSelection(const std::string& chosenPath);
+    void RenderNonWinFileDialog();
+#endif
 };
 
 #endif // __MAINWINDOW_HPP

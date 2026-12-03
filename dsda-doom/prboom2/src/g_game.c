@@ -2965,8 +2965,10 @@ void G_XDRE_SetDemoOptions(int no_monsters, int respawn, int fast)
     respawnparm = clrespawnparm = respawn;
     fastparm = clfastparm = fast;
 
+    const dboolean is_nightmare = (gameskill == 4);
+
     /* update dsda skill_info fast monsters flag */
-    if (fast)
+    if (fast || is_nightmare)
     {
         skill_info.flags |= SI_FAST_MONSTERS;
     }
@@ -2976,7 +2978,7 @@ void G_XDRE_SetDemoOptions(int no_monsters, int respawn, int fast)
     }
 
     /* update dsda skill_info respawn time */
-    if (respawn)
+    if (respawn || is_nightmare)
     {
         if (skill_info.respawn_time <= 0)
             skill_info.respawn_time = 12;
@@ -4076,9 +4078,14 @@ const byte* G_ReadDemoHeaderEx(const byte *demo_p, size_t size, unsigned int par
 
   displayplayer = consoleplayer;
 
-  if (playeringame[1])
   {
-    netgame = true;
+    int active_players = 0;
+    for (i = 0; i < g_maxplayers; i++)
+    {
+      if (playeringame[i])
+        active_players++;
+    }
+    netgame = (active_players > 1 || solo_net) ? true : false;
   }
 
 #ifdef XDRE

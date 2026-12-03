@@ -148,6 +148,115 @@ namespace xdre {
     bool getThingHealth();
     void toggleThingIndex();
     bool getThingIndex();
+	
+	bool exportTelemetryCSV(const char* filepath);
+	std::string verifySimParity();
+	
+	struct WallrunSearchParams {
+    int horizonTics      = 8;
+    int beamWidth        = 5376;
+    int setupNoSlideTics = 0;
+    int attemptCount     = 1;
+    bool noBackpedal     = false;
+    int minTurn          = -32;
+    int maxTurn          = 32;
+    int weightProgress   = 16;
+    int weightSpeed      = 24;
+    int weightWallBonus  = 35;
+    int weightPrior      = 100;
+    bool snapZeroFrac    = false;
+    int zeroFracAxis     = 0; /* 0 = auto (X or Y), 1 = X axis only, 2 = Y axis only */
+    bool useTarget       = false;
+    double targetX       = 0.0;
+    double targetY       = 0.0;
+    bool applyToDemo     = false;
+	int numThreads = 0;
+	int subpixelPrecision = 0; /* 0 = normal (4x4), 1 = high (1x1) */
+};
+
+struct WallrunChainCandidate {
+    int attemptIndex     = 0;
+    int beamRank         = 0;
+    double startX        = 0.0;
+    double startY        = 0.0;
+    double endX          = 0.0;
+    double endY          = 0.0;
+    double startSpeed    = 0.0;
+    double endSpeed      = 0.0;
+    double endMomX       = 0.0;
+    double endMomY       = 0.0;
+    double netDist       = 0.0;
+    long long score      = 0;
+    int totalSlides      = 0;
+    bool hasZeroFrac     = false;
+    unsigned int baseTic = 0;
+    double elapsedMs     = 0.0;
+    uint64_t statesEval  = 0;
+    std::string statusBanner;
+    std::vector<TicData> cmds;
+    mutable std::string traceLog; /* lazily formatted on demand so 2048+ rows load in <2 ms */
+};
+
+struct FastMoveTicSpec {
+        int ticNumber = 0;
+        int runStart = 0, runEnd = 0;
+        int strafeStart = 0, strafeEnd = 0;
+        int turnStart = 0, turnEnd = 0;
+        unsigned char buttons = 0;
+    };
+
+    struct FastMoveCheck {
+        bool active = false;
+        int op = 0; /* 0:=, 1:!=, 2:>=, 3:>, 4:<=, 5:<, 6:Min, 7:Max, 8:acap */
+        double val = 0.0;
+    };
+
+    struct FastMoveParams {
+        int targetTic = 0;
+        int angleType = 3; /* 0: LT, 1: FA, 2: deg, 3: BA */
+        int numThreads = 0; /* 0 = auto (all cores), 1..32 = explicit thread count */
+        FastMoveCheck speed;
+        FastMoveCheck xPos;
+        FastMoveCheck yPos;
+        FastMoveCheck zPos;
+        FastMoveCheck xMom;
+        FastMoveCheck yMom;
+        FastMoveCheck angle;
+        bool checkUse = false;
+    };
+
+    struct FastMoveWinCmd {
+        int frame = 0;
+        int forwardmove = 0;
+        int sidemove = 0;
+        int angleturn = 0;
+        unsigned int buttons = 0;
+    };
+
+    struct FastMoveResult {
+        bool found = false;
+        int baseTic = 0;
+        double elapsedMs = 0.0;
+        uint64_t evaluatedCombos = 0;
+        double bestMetric = 0.0;
+        std::string summary;
+        std::vector<FastMoveWinCmd> winCmds;
+    };
+
+    FastMoveResult runFastMovementBruteForce(
+        const std::vector<FastMoveTicSpec>& tics,
+        const FastMoveParams& params
+    );
+
+std::string loadTelemetryPriorCSV(const char* filepath, bool resetExisting = false);
+std::string getTelemetryPriorSummary();
+void resetTelemetryPrior();
+std::string runWallrunSearch(const WallrunSearchParams& params);
+std::string runWallrunSearchMulti(const WallrunSearchParams& params, std::vector<WallrunChainCandidate>& outChains);
+std::string getWallrunChainTrace(const WallrunChainCandidate& chain);
+std::string polishWallrunChainZeroFrac(const WallrunSearchParams& params, WallrunChainCandidate& ioChain);
+bool applyWallrunChainToDemo(const WallrunChainCandidate& chain);
+std::string testWallrunSearch(int horizonTics, bool applyToDemo);
 };
 
 

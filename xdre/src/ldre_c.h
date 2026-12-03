@@ -2,6 +2,7 @@
 #define __LDRE_C_H
 
 #include "m_fixed.h"
+#include "sim_move.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -52,6 +53,48 @@ int x_getThingHealth(void);
 void x_setThingHealth(int enabled);
 int x_getThingIndex(void);
 void x_setThingIndex(int enabled);
+
+typedef struct {
+    int valid;
+    int map;
+    int leveltime;
+    int32_t x_fixed;
+    int32_t y_fixed;
+    int32_t z_fixed;
+    int32_t floorz_fixed;
+    int32_t prev_x_fixed;
+    int32_t prev_y_fixed;
+    int32_t momx_fixed;
+    int32_t momy_fixed;
+    int32_t momz_fixed;
+    int32_t pre_slide_momx_fixed;
+    int32_t pre_slide_momy_fixed;
+    uint32_t angle_bam;
+    int is_airborne;
+    int slide_count;
+    int slide_line;
+    double wall_angle_deg;
+} xTelemetrySample_t;
+
+void x_resetTelemetryTicCounters(void);
+void x_getTelemetrySample(xTelemetrySample_t *out);
+
+typedef struct {
+    SimMapSnapshot snap;
+    SimVertex*     v_buf;
+    SimLine*       l_buf;
+    SimSector*     s_buf;
+    SimSubsector*  ss_buf;
+    SimNode*       n_buf;
+    int32_t*       bmap_buf;
+    int32_t*       blump_buf;
+    SimSolidThing* th_buf;
+} xSimMapOwner_t;
+
+int  x_buildSimMapSnapshot(xSimMapOwner_t* owner);
+void x_freeSimMapSnapshot(xSimMapOwner_t* owner);
+int  x_captureSimPlayerState(SimPlayerState* out);
+void x_syncSimMapSectors(xSimMapOwner_t* owner);
 
 #ifdef __cplusplus
 }

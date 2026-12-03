@@ -6,6 +6,9 @@
 #include "SDL.h"
 
 #ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
 #include <commdlg.h>
 #include <shellapi.h>
@@ -31,6 +34,8 @@
 #include <cstring>
 #include <cctype>
 #include <vector>
+#include <unordered_set>
+#include <cstdint>
 
 extern "C" void XDRE_GetLoadedWads(char *iwad_out, size_t iwad_len, char *pwad_out, size_t pwad_len);
 
@@ -548,7 +553,7 @@ void MainWindow::LoadConfig() {
         "j", "i", "c", "x", "n",
         "m", "f", "l", "o",
         "w", "a", "s", "d",
-        "b", "z", "q",
+        "e", "z", "q",
         "ssp", "pss", "load", "save", "exit",
         "bq", "be", "pg", "ph", "re", "rt",
         "g", "tr", "ty", "tc", "tx",
@@ -564,6 +569,20 @@ void MainWindow::LoadConfig() {
     m_selectedAngleType = std::stoi(IniRead("AngleType", "3"));
     m_selectedSavepointStyle = std::stoi(IniRead("SavepointMode", "1"));
     m_lastDirectory = IniRead("LastDirectory", ".");
+
+#ifndef _WIN32
+    m_favoriteDirs.clear();
+    std::string favRaw = IniRead("FavoriteDirs", "");
+    if (!favRaw.empty()) {
+        std::istringstream favStream(favRaw);
+        std::string item;
+        while (std::getline(favStream, item, '|')) {
+            if (!item.empty()) {
+                m_favoriteDirs.push_back(item);
+            }
+        }
+    }
+#endif
     m_bloodEnabled = (std::stoi(IniRead("Blood", "0")) != 0);
 	m_momHighlightEnabled = (std::stoi(IniRead("MomHighlightEnabled", "1")) != 0);
     m_momLossThreshold = std::stof(IniRead("MomLossThreshold", "5.0"));
@@ -626,6 +645,17 @@ void MainWindow::WriteConfig() {
     IniWrite("AngleType", std::to_string(m_selectedAngleType));
     IniWrite("SavepointMode", std::to_string(m_selectedSavepointStyle));
     IniWrite("LastDirectory", m_lastDirectory);
+
+#ifndef _WIN32
+    {
+        std::string favJoined;
+        for (size_t i = 0; i < m_favoriteDirs.size(); ++i) {
+            if (i > 0) favJoined += '|';
+            favJoined += m_favoriteDirs[i];
+        }
+        IniWrite("FavoriteDirs", favJoined);
+    }
+#endif
     IniWrite("Blood", m_bloodEnabled ? "1" : "0");
 	IniWrite("MomHighlightEnabled", m_momHighlightEnabled ? "1" : "0");
     IniWrite("MomLossThreshold", std::to_string(m_momLossThreshold));
@@ -885,10 +915,15 @@ void MainWindow::Render() {
     RenderKeysDialog();
     RenderExitDialog();
     RenderBRSDialog();
+    RenderFastMoveBRSDialog();
     RenderSegmentDialog();
     RenderOptionsDialog();
+    RenderWallrunLabDialog();
+#ifndef _WIN32
+    RenderNonWinFileDialog();
+#endif
 	
-	ImGui::End();
+    ImGui::End();
 }
 
 void MainWindow::RenderMenuBar() {
@@ -902,10 +937,58 @@ void MainWindow::RenderMenuBar() {
         }
 
         if (ImGui::BeginMenu("Tools")) {
-            if (ImGui::MenuItem("Brute-force...")) {
+            if (ImGui::MenuItem("Edit Header...")) {
+                xdre::getOptions(m_headerOptions);
+                for (int i = 0; i < 6; ++i) {
+                    if (s_allowedComplevels[i] == m_headerOptions[0]) {
+                        m_headerComplevelIndex = i;
+                        break;
+                    }
+                }
+                m_showHeaderDialog = true;
+            }
+            if (ImGui::MenuItem("Slow-motion/Segment...")) {
+                m_segmentSkipTic = static_cast<int>(xdre::getCurrentTic());
+                m_segmentStatusMessage = "";
+
+                std::string tempDemo = GetExeDirectory() + "segment_temp_input.lmp";
+                FILE* f = std::fopen(tempDemo.c_str(), "wb");
+                if (f) {
+                    xdre::save(f);
+                    std::fclose(f);
+                    std::strncpy(m_segmentDemoPath, tempDemo.c_str(), sizeof(m_segmentDemoPath) - 1);
+                    m_segmentDemoPath[sizeof(m_segmentDemoPath) - 1] = '\0';
+                }
+
+                m_showSegmentDialog = true;
+            }
+            if (ImGui::MenuItem("Export Learning File")) {
+#ifdef _WIN32
+                std::string csvPath = OpenNativeFileDialog(true);
+                if (!csvPath.empty()) {
+                    // Replace .lmp default extension with .csv if user didn't specify one
+                    if (HasExtension(csvPath, ".lmp")) {
+                        csvPath = csvPath.substr(0, csvPath.size() - 4) + ".csv";
+                    }
+                    xdre::exportTelemetryCSV(csvPath.c_str());
+                }
+#else
+                OpenNonWinFileDialog(FileDialogMode::SaveCSV, m_lastDirectory, "telemetry.csv");
+#endif
+            }
+            ImGui::Separator();
+            if (ImGui::MenuItem("Diagonal Wallrun Search...")) {
+                m_showWallrunLabDialog = true;
+            }
+            if (ImGui::MenuItem("Fast Movement Brute-force...")) {
+                m_fmTargetTic = static_cast<int>(xdre::getCurrentTic());
+                m_fmChkAngleType = m_selectedAngleType;
+                m_showFastMoveBRSDialog = true;
+            }
+            if (ImGui::MenuItem("Full Brute-force...")) {
                 m_brsInitialTic = static_cast<int>(xdre::getCurrentTic());
-				m_brsTargetTic  = m_brsInitialTic; // default target tic to current tic
-				m_chkAngleType = m_selectedAngleType; // default angle type to selected type
+                m_brsTargetTic  = m_brsInitialTic; // default target tic to current tic
+                m_chkAngleType = m_selectedAngleType; // default angle type to selected type
 
                 // ensure active options from ldre are refreshed
                 xdre::getOptions(m_headerOptions);
@@ -921,31 +1004,13 @@ void MainWindow::RenderMenuBar() {
                 }
                 m_showBRSDialog = true;
             }
-            if (ImGui::MenuItem("Edit Header...")) {
-                xdre::getOptions(m_headerOptions);
-                for (int i = 0; i < 6; ++i) {
-                    if (s_allowedComplevels[i] == m_headerOptions[0]) {
-                        m_headerComplevelIndex = i;
-                        break;
-                    }
-                }
-                m_showHeaderDialog = true;
+#if 0
+            if (ImGui::MenuItem("Verify Sim Parity")) {
+                m_brsResultDetails = xdre::verifySimParity();
+                m_brsStatusMessage = "Parity check complete.";
+                m_showBRSDialog = true;
             }
-			if (ImGui::MenuItem("Slowmotion/Segment...")) {
-                m_segmentSkipTic = static_cast<int>(xdre::getCurrentTic());
-                m_segmentStatusMessage = "";
-
-                std::string tempDemo = GetExeDirectory() + "segment_temp_input.lmp";
-                FILE* f = std::fopen(tempDemo.c_str(), "wb");
-                if (f) {
-                    xdre::save(f);
-                    std::fclose(f);
-                    std::strncpy(m_segmentDemoPath, tempDemo.c_str(), sizeof(m_segmentDemoPath) - 1);
-                    m_segmentDemoPath[sizeof(m_segmentDemoPath) - 1] = '\0';
-                }
-
-                m_showSegmentDialog = true;
-            }
+#endif
             ImGui::EndMenu();
         }
 
@@ -1773,10 +1838,1029 @@ void MainWindow::RenderGeneralSection() {
     }
 }
 
-std::string MainWindow::OpenNativeFileDialog(bool isSave) {
-    char filename[MAX_PATH] = "";
+#ifndef _WIN32
+static std::string ToLowerCopy(const std::string& s) {
+    std::string out = s;
+    for (char& c : out) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return out;
+}
 
+static std::string FormatHumanFileSize(uint64_t bytes) {
+    char buf[32];
+    if (bytes < 1024ULL) {
+        snprintf(buf, sizeof(buf), "%llu B", static_cast<unsigned long long>(bytes));
+    } else if (bytes < 1024ULL * 1024ULL) {
+        snprintf(buf, sizeof(buf), "%.1f KB", static_cast<double>(bytes) / 1024.0);
+    } else {
+        snprintf(buf, sizeof(buf), "%.2f MB", static_cast<double>(bytes) / (1024.0 * 1024.0));
+    }
+    return buf;
+}
+
+static std::string JoinPosixPath(const std::string& dir, const std::string& name) {
+    if (dir.empty() || dir == ".") return name;
+    if (dir == "/") return "/" + name;
+    if (dir.back() == '/') return dir + name;
+    return dir + "/" + name;
+}
+
+static std::string ParentPosixPath(const std::string& path) {
+    if (path.empty() || path == "/") return "/";
+    std::string p = path;
+    while (p.size() > 1 && p.back() == '/') p.pop_back();
+    size_t slash = p.find_last_of('/');
+    if (slash == std::string::npos) return ".";
+    if (slash == 0) return "/";
+    return p.substr(0, slash);
+}
+
+static bool IsPosixDir(const std::string& path) {
+    struct stat st;
+    return (stat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode));
+}
+
+static bool IsPosixRegularFile(const std::string& path) {
+    struct stat st;
+    return (stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode));
+}
+
+static std::string ResolvePosixDir(const std::string& rawDir) {
+    char resolvedBuf[PATH_MAX] = "";
+    std::string candidate = rawDir.empty() ? "." : rawDir;
+    if (IsPosixRegularFile(candidate)) {
+        candidate = ParentPosixPath(candidate);
+    }
+    if (realpath(candidate.c_str(), resolvedBuf) != nullptr && IsPosixDir(resolvedBuf)) {
+        return std::string(resolvedBuf);
+    }
+    if (realpath(".", resolvedBuf) != nullptr) {
+        return std::string(resolvedBuf);
+    }
+    return ".";
+}
+
+void MainWindow::OpenNonWinFileDialog(FileDialogMode mode, const std::string& initialDir, const std::string& defaultFilename) {
+    m_fileDialog.mode = mode;
+    m_fileDialog.openRequested = true;
+    m_fileDialog.showNewFolderInput = false;
+    m_fileDialog.pendingOverwriteConfirm = false;
+    m_fileDialog.pendingOverwritePath.clear();
+    m_fileDialog.selectedNames.clear();
+    m_fileDialog.lastClickedIdx = -1;
+    m_fileDialog.filterBuf[0] = '\0';
+    m_fileDialog.newFolderBuf[0] = '\0';
+
+    std::string startDir = initialDir;
+    if (startDir.empty()) {
+        startDir = !m_lastDirectory.empty() ? m_lastDirectory : GetExeDirectory();
+    }
+    m_fileDialog.currentDir = ResolvePosixDir(startDir);
+
+    std::strncpy(m_fileDialog.pathInputBuf, m_fileDialog.currentDir.c_str(), sizeof(m_fileDialog.pathInputBuf) - 1);
+    m_fileDialog.pathInputBuf[sizeof(m_fileDialog.pathInputBuf) - 1] = '\0';
+
+    std::strncpy(m_fileDialog.filenameBuf, defaultFilename.c_str(), sizeof(m_fileDialog.filenameBuf) - 1);
+    m_fileDialog.filenameBuf[sizeof(m_fileDialog.filenameBuf) - 1] = '\0';
+
+    RefreshNonWinFileDialog();
+}
+
+void MainWindow::RefreshNonWinFileDialog() {
+    m_fileDialog.entries.clear();
+    m_fileDialog.selectedNames.clear();
+    m_fileDialog.lastClickedIdx = -1;
+
+    m_fileDialog.currentDir = ResolvePosixDir(m_fileDialog.currentDir);
+    std::strncpy(m_fileDialog.pathInputBuf, m_fileDialog.currentDir.c_str(), sizeof(m_fileDialog.pathInputBuf) - 1);
+    m_fileDialog.pathInputBuf[sizeof(m_fileDialog.pathInputBuf) - 1] = '\0';
+
+    DIR* dir = opendir(m_fileDialog.currentDir.c_str());
+    if (!dir) return;
+
+    std::string filterLower = ToLowerCopy(m_fileDialog.filterBuf);
+    struct dirent* entry = nullptr;
+
+    while ((entry = readdir(dir)) != nullptr) {
+        std::string name(entry->d_name);
+        if (name == "." || name == "..") continue;
+        if (!m_fileDialog.showHidden && !name.empty() && name[0] == '.') continue;
+        if (!filterLower.empty() && ToLowerCopy(name).find(filterLower) == std::string::npos) continue;
+
+        std::string fullPath = JoinPosixPath(m_fileDialog.currentDir, name);
+        struct stat st;
+        if (stat(fullPath.c_str(), &st) != 0) continue;
+
+        bool isDir = S_ISDIR(st.st_mode);
+        uint64_t fSize = 0;
+
+        if (!isDir) {
+            bool extOk = true;
+            if (!m_fileDialog.showAllFiles) {
+                switch (m_fileDialog.mode) {
+                    case FileDialogMode::SelectFolder:
+                        extOk = false;
+                        break;
+                    case FileDialogMode::LoadDemo:
+                    case FileDialogMode::SaveDemo:
+                        extOk = HasExtension(name, ".lmp");
+                        break;
+                    case FileDialogMode::LoadCSVMulti:
+                    case FileDialogMode::SaveCSV:
+                        extOk = HasExtension(name, ".csv");
+                        break;
+                    case FileDialogMode::SelectConfig:
+                        extOk = HasExtension(name, ".cfg");
+                        break;
+                    default:
+                        break;
+                }
+            } else if (m_fileDialog.mode == FileDialogMode::SelectFolder) {
+                extOk = false;
+            }
+
+            if (!extOk) continue;
+            fSize = static_cast<uint64_t>(st.st_size);
+        }
+
+        m_fileDialog.entries.push_back({ name, isDir, fSize });
+    }
+
+    closedir(dir);
+
+    std::sort(m_fileDialog.entries.begin(), m_fileDialog.entries.end(),
+        [](const FileDialogEntry& a, const FileDialogEntry& b) {
+            if (a.isDir != b.isDir) {
+                return a.isDir;
+            }
+            std::string la = ToLowerCopy(a.name);
+            std::string lb = ToLowerCopy(b.name);
+            if (la != lb) return la < lb;
+            return a.name < b.name;
+        });
+}
+
+void MainWindow::ConfirmNonWinFileDialogSelection(const std::string& chosenPath) {
+    if (chosenPath.empty()) return;
+
+    if (m_fileDialog.mode != FileDialogMode::SelectFolder) {
+        std::string parent = ParentPosixPath(chosenPath);
+        if (!parent.empty()) {
+            m_lastDirectory = parent;
+            WriteConfig();
+        }
+    }
+
+    switch (m_fileDialog.mode) {
+        case FileDialogMode::LoadDemo: {
+            FILE* f = std::fopen(chosenPath.c_str(), "rb");
+            if (f) {
+                ++m_segmentLaunchGen;
+                m_segmentPendingReload = false;
+                xdre::load(f);
+                m_ticMomentumCache.clear();
+                m_ticMomentumValid.clear();
+                m_brsTics.clear();
+                m_selectedBRSTic = -1;
+                std::fclose(f);
+            }
+            break;
+        }
+        case FileDialogMode::SaveDemo: {
+            FILE* f = std::fopen(chosenPath.c_str(), "wb");
+            if (f) {
+                xdre::save(f);
+                std::fclose(f);
+            }
+            break;
+        }
+        case FileDialogMode::LoadCSVMulti: {
+            std::ostringstream log;
+            if (!m_fileDialog.selectedNames.empty()) {
+                for (const auto& name : m_fileDialog.selectedNames) {
+                    std::string full = JoinPosixPath(m_fileDialog.currentDir, name);
+                    log << xdre::loadTelemetryPriorCSV(full.c_str(), false);
+                }
+            } else {
+                log << xdre::loadTelemetryPriorCSV(chosenPath.c_str(), false);
+            }
+            m_wrLogText = log.str();
+            break;
+        }
+        case FileDialogMode::SaveCSV: {
+            xdre::exportTelemetryCSV(chosenPath.c_str());
+            break;
+        }
+        case FileDialogMode::SelectFolder: {
+            std::strncpy(m_segmentDirPath, chosenPath.c_str(), sizeof(m_segmentDirPath) - 1);
+            m_segmentDirPath[sizeof(m_segmentDirPath) - 1] = '\0';
+            break;
+        }
+        case FileDialogMode::SelectConfig: {
+            std::strncpy(m_segmentConfigPath, chosenPath.c_str(), sizeof(m_segmentConfigPath) - 1);
+            m_segmentConfigPath[sizeof(m_segmentConfigPath) - 1] = '\0';
+            break;
+        }
+        default:
+            break;
+    }
+
+    m_fileDialog.mode = FileDialogMode::None;
+    m_fileDialog.pendingOverwriteConfirm = false;
+    m_fileDialog.pendingOverwritePath.clear();
+    ImGui::CloseCurrentPopup();
+}
+
+static std::vector<std::pair<std::string, std::string>> GetLinuxStandardPlaces(const std::string& exeDir) {
+    std::vector<std::pair<std::string, std::string>> places;
+    const char* homeEnv = std::getenv("HOME");
+    std::string home = (homeEnv && homeEnv[0] != '\0') ? homeEnv : "";
+
+    if (!home.empty() && IsPosixDir(home)) {
+        places.push_back({ "Home", home });
+        const char* subNames[] = { "Desktop", "Documents", "Downloads", "Music", "Pictures", "Videos" };
+        for (const char* sub : subNames) {
+            std::string candidate = JoinPosixPath(home, sub);
+            if (IsPosixDir(candidate)) {
+                places.push_back({ sub, candidate });
+            }
+        }
+    }
+
+    if (!exeDir.empty()) {
+        std::string cleanExe = ResolvePosixDir(exeDir);
+        if (IsPosixDir(cleanExe)) {
+            places.push_back({ "LDRE Dir", cleanExe });
+        }
+    }
+
+    if (IsPosixDir("/")) {
+        places.push_back({ "Filesystem (/)", "/" });
+    }
+
+    return places;
+}
+
+void MainWindow::RenderNonWinFileDialog() {
+    if (m_fileDialog.openRequested) {
+        ImGui::OpenPopup("File Browser");
+        m_fileDialog.openRequested = false;
+    }
+
+    ImVec2 workSize = ImGui::GetMainViewport()->WorkSize;
+    ImVec2 center   = ImGui::GetMainViewport()->GetCenter();
+    float modalW    = (std::min)(820.0f, (std::max)(500.0f, workSize.x - 28.0f));
+    float modalH    = (std::min)(540.0f, (std::max)(360.0f, workSize.y - 28.0f));
+    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowSize(ImVec2(modalW, modalH), ImGuiCond_Always);
+
+    if (ImGui::BeginPopupModal("File Browser", nullptr, ImGuiWindowFlags_NoResize)) {
+        const char* titleHint      = "Select File";
+        const char* actionLabel    = "Open";
+        const char* primaryExtDesc = "All Files (*.*)";
+        bool isSaveMode            = false;
+        bool hasPrimaryExtFilter   = true;
+
+        switch (m_fileDialog.mode) {
+            case FileDialogMode::LoadDemo:
+                titleHint      = "Load Demo";
+                actionLabel    = "Load";
+                primaryExtDesc = "Doom Demo Files (*.lmp)";
+                break;
+            case FileDialogMode::SaveDemo:
+                titleHint      = "Save Demo";
+                actionLabel    = "Save";
+                primaryExtDesc = "Doom Demo Files (*.lmp)";
+                isSaveMode     = true;
+                break;
+            case FileDialogMode::LoadCSVMulti:
+                titleHint      = "Select Telemetry CSV File(s)";
+                actionLabel    = "Add Selected";
+                primaryExtDesc = "Telemetry CSV Files (*.csv)";
+                break;
+            case FileDialogMode::SaveCSV:
+                titleHint      = "Export Telemetry CSV";
+                actionLabel    = "Export";
+                primaryExtDesc = "Telemetry CSV Files (*.csv)";
+                isSaveMode     = true;
+                break;
+            case FileDialogMode::SelectFolder:
+                titleHint           = "Select DSDA Segment Folder";
+                actionLabel         = "Select Folder";
+                primaryExtDesc      = "Directories Only";
+                hasPrimaryExtFilter = false;
+                break;
+            case FileDialogMode::SelectConfig:
+                titleHint      = "Select DSDA Config";
+                actionLabel    = "Select";
+                primaryExtDesc = "DSDA Config Files (*.cfg)";
+                break;
+            default:
+                break;
+        }
+
+        ImGui::TextColored(ImVec4(0.45f, 0.85f, 1.0f, 1.0f), "%s", titleHint);
+        if (m_fileDialog.mode == FileDialogMode::LoadCSVMulti) {
+            ImGui::SameLine();
+            ImGui::TextDisabled("(Ctrl+Click / Shift+Click for multi-select)");
+        }
+        ImGui::Separator();
+
+        // top navigation bar
+        if (ImGui::Button("Up")) {
+            std::string parent = ParentPosixPath(m_fileDialog.currentDir);
+            if (!parent.empty() && parent != m_fileDialog.currentDir) {
+                m_fileDialog.currentDir = parent;
+                RefreshNonWinFileDialog();
+            }
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("New Folder")) {
+            m_fileDialog.showNewFolderInput = !m_fileDialog.showNewFolderInput;
+            m_fileDialog.newFolderBuf[0] = '\0';
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Refresh")) {
+            RefreshNonWinFileDialog();
+        }
+        ImGui::SameLine();
+        bool alreadyFav = (std::find(m_favoriteDirs.begin(), m_favoriteDirs.end(), m_fileDialog.currentDir) != m_favoriteDirs.end());
+        if (ImGui::Button(alreadyFav ? "Unpin Favorite" : "+ Favorite")) {
+            if (alreadyFav) {
+                m_favoriteDirs.erase(std::remove(m_favoriteDirs.begin(), m_favoriteDirs.end(), m_fileDialog.currentDir), m_favoriteDirs.end());
+            } else if (!m_fileDialog.currentDir.empty() && IsPosixDir(m_fileDialog.currentDir)) {
+                m_favoriteDirs.push_back(m_fileDialog.currentDir);
+            }
+            WriteConfig();
+        }
+
+        // editable path bar
+        ImGui::AlignTextToFramePadding();
+        ImGui::Text("Path:");
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(-1.0f);
+        if (ImGui::InputText("##FbPathInput", m_fileDialog.pathInputBuf, sizeof(m_fileDialog.pathInputBuf), ImGuiInputTextFlags_EnterReturnsTrue)) {
+            std::string typed = m_fileDialog.pathInputBuf;
+            if (IsPosixDir(typed)) {
+                m_fileDialog.currentDir = typed;
+                RefreshNonWinFileDialog();
+            } else if (IsPosixRegularFile(typed)) {
+                m_fileDialog.currentDir = ParentPosixPath(typed);
+                size_t slash = typed.find_last_of('/');
+                std::string fname = (slash != std::string::npos) ? typed.substr(slash + 1) : typed;
+                std::strncpy(m_fileDialog.filenameBuf, fname.c_str(), sizeof(m_fileDialog.filenameBuf) - 1);
+                m_fileDialog.filenameBuf[sizeof(m_fileDialog.filenameBuf) - 1] = '\0';
+                RefreshNonWinFileDialog();
+            }
+        }
+
+        // optional inline new folder creator
+        if (m_fileDialog.showNewFolderInput) {
+            ImGui::AlignTextToFramePadding();
+            ImGui::Text("Folder Name:");
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(240.0f);
+            bool createEnter = ImGui::InputText("##FbNewFolderName", m_fileDialog.newFolderBuf, sizeof(m_fileDialog.newFolderBuf), ImGuiInputTextFlags_EnterReturnsTrue);
+            ImGui::SameLine();
+            if (ImGui::Button("Create") || createEnter) {
+                if (m_fileDialog.newFolderBuf[0] != '\0') {
+                    std::string newDir = JoinPosixPath(m_fileDialog.currentDir, m_fileDialog.newFolderBuf);
+                    mkdir(newDir.c_str(), 0755);
+                    if (IsPosixDir(newDir)) {
+                        m_fileDialog.currentDir = newDir;
+                        m_fileDialog.showNewFolderInput = false;
+                        m_fileDialog.newFolderBuf[0] = '\0';
+                        RefreshNonWinFileDialog();
+                    }
+                }
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Cancel##NewDir")) {
+                m_fileDialog.showNewFolderInput = false;
+            }
+        }
+
+        // search filter and hidden toggle row
+        ImGui::AlignTextToFramePadding();
+        ImGui::Text("Search:");
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(220.0f);
+        if (ImGui::InputText("##FbFilter", m_fileDialog.filterBuf, sizeof(m_fileDialog.filterBuf))) {
+            RefreshNonWinFileDialog();
+        }
+        ImGui::SameLine();
+        if (ImGui::Checkbox("Show Hidden", &m_fileDialog.showHidden)) {
+            RefreshNonWinFileDialog();
+        }
+
+        // split body
+        float footerReserve = (m_fileDialog.mode == FileDialogMode::SelectFolder)
+            ? (ImGui::GetFrameHeightWithSpacing() * 2.1f)
+            : (ImGui::GetFrameHeightWithSpacing() * 3.3f);
+
+        std::unordered_set<std::string> selectedSet(m_fileDialog.selectedNames.begin(), m_fileDialog.selectedNames.end());
+        std::string dirToEnter;
+        std::string fileToImmediateConfirm;
+
+        // places and favorites sidebar
+        if (ImGui::BeginChild("FbPlacesSidebar", ImVec2(175.0f, -footerReserve), true)) {
+            ImGui::TextDisabled("Places");
+            ImGui::Separator();
+
+            auto stdPlaces = GetLinuxStandardPlaces(GetExeDirectory());
+            for (size_t p = 0; p < stdPlaces.size(); ++p) {
+                bool isCur = (m_fileDialog.currentDir == stdPlaces[p].second);
+                ImGui::PushID(static_cast<int>(p));
+                if (ImGui::Selectable(stdPlaces[p].first.c_str(), isCur)) {
+                    m_fileDialog.currentDir = stdPlaces[p].second;
+                    RefreshNonWinFileDialog();
+                }
+                ImGui::PopID();
+            }
+
+            ImGui::Spacing();
+            ImGui::TextDisabled("Favorites");
+            ImGui::Separator();
+
+            if (m_favoriteDirs.empty()) {
+                ImGui::TextDisabled("(None)");
+            } else {
+                int removeFavIdx = -1;
+                for (int f = 0; f < static_cast<int>(m_favoriteDirs.size()); ++f) {
+                    const std::string& favPath = m_favoriteDirs[f];
+                    size_t slash = favPath.find_last_of('/');
+                    std::string displayName = (slash != std::string::npos && slash + 1 < favPath.size())
+                        ? favPath.substr(slash + 1)
+                        : favPath;
+
+                    bool isCur = (m_fileDialog.currentDir == favPath);
+                    ImGui::PushID(1000 + f);
+
+                    float availW = ImGui::GetContentRegionAvail().x;
+                    if (ImGui::Selectable(displayName.c_str(), isCur, 0, ImVec2(availW - 22.0f, 0.0f))) {
+                        if (IsPosixDir(favPath)) {
+                            m_fileDialog.currentDir = favPath;
+                            RefreshNonWinFileDialog();
+                        }
+                    }
+                    if (ImGui::IsItemHovered()) {
+                        ImGui::SetTooltip("%s", favPath.c_str());
+                    }
+                    ImGui::SameLine();
+                    if (ImGui::SmallButton("x")) {
+                        removeFavIdx = f;
+                    }
+                    ImGui::PopID();
+                }
+                if (removeFavIdx >= 0) {
+                    m_favoriteDirs.erase(m_favoriteDirs.begin() + removeFavIdx);
+                    WriteConfig();
+                }
+            }
+        }
+        ImGui::EndChild();
+
+        ImGui::SameLine();
+
+        // directory and file table
+        if (ImGui::BeginTable("NonWinFileTable", 2, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY, ImVec2(0.0f, -footerReserve))) {
+            ImGui::TableSetupColumn("Name", ImGuiTableColumnFlags_WidthStretch);
+            ImGui::TableSetupColumn("Size", ImGuiTableColumnFlags_WidthFixed, 90.0f);
+            ImGui::TableHeadersRow();
+
+            ImGuiListClipper clipper;
+            clipper.Begin(static_cast<int>(m_fileDialog.entries.size()));
+            while (clipper.Step()) {
+                for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i) {
+                    const auto& item = m_fileDialog.entries[i];
+                    ImGui::TableNextRow();
+
+                    bool isSelected = (selectedSet.count(item.name) > 0);
+                    if (isSelected) {
+                        ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg0, ImGui::GetColorU32(ImVec4(0.25f, 0.45f, 0.75f, 0.70f)));
+                    }
+
+                    ImGui::TableSetColumnIndex(0);
+                    std::string label = item.isDir ? ("[DIR] " + item.name) : item.name;
+                    if (item.isDir) {
+                        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.95f, 0.85f, 0.45f, 1.0f));
+                    }
+
+                    if (ImGui::Selectable(label.c_str(), isSelected, ImGuiSelectableFlags_SpanAllColumns)) {
+                        ImGuiIO& io = ImGui::GetIO();
+                        if (m_fileDialog.mode == FileDialogMode::LoadCSVMulti && !item.isDir && io.KeyCtrl) {
+                            auto it = std::find(m_fileDialog.selectedNames.begin(), m_fileDialog.selectedNames.end(), item.name);
+                            if (it != m_fileDialog.selectedNames.end()) {
+                                m_fileDialog.selectedNames.erase(it);
+                            } else {
+                                m_fileDialog.selectedNames.push_back(item.name);
+                            }
+                            m_fileDialog.lastClickedIdx = i;
+                        } else if (m_fileDialog.mode == FileDialogMode::LoadCSVMulti && !item.isDir && io.KeyShift && m_fileDialog.lastClickedIdx >= 0) {
+                            m_fileDialog.selectedNames.clear();
+                            int lo = (std::min)(m_fileDialog.lastClickedIdx, i);
+                            int hi = (std::max)(m_fileDialog.lastClickedIdx, i);
+                            for (int k = lo; k <= hi; ++k) {
+                                if (!m_fileDialog.entries[k].isDir) {
+                                    m_fileDialog.selectedNames.push_back(m_fileDialog.entries[k].name);
+                                }
+                            }
+                        } else {
+                            m_fileDialog.selectedNames.clear();
+                            m_fileDialog.selectedNames.push_back(item.name);
+                            m_fileDialog.lastClickedIdx = i;
+                            if (!item.isDir) {
+                                std::strncpy(m_fileDialog.filenameBuf, item.name.c_str(), sizeof(m_fileDialog.filenameBuf) - 1);
+                                m_fileDialog.filenameBuf[sizeof(m_fileDialog.filenameBuf) - 1] = '\0';
+                            }
+                        }
+                    }
+
+                    if (item.isDir) {
+                        ImGui::PopStyleColor();
+                    }
+
+                    if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+                        if (item.isDir) {
+                            dirToEnter = item.name;
+                        } else if (m_fileDialog.mode != FileDialogMode::SelectFolder) {
+                            fileToImmediateConfirm = item.name;
+                        }
+                    }
+
+                    ImGui::TableSetColumnIndex(1);
+                    if (item.isDir) {
+                        ImGui::TextDisabled("<DIR>");
+                    } else {
+                        ImGui::TextUnformatted(FormatHumanFileSize(item.fileSize).c_str());
+                    }
+                }
+            }
+            ImGui::EndTable();
+        }
+
+        if (!dirToEnter.empty()) {
+            m_fileDialog.currentDir = JoinPosixPath(m_fileDialog.currentDir, dirToEnter);
+            RefreshNonWinFileDialog();
+        }
+
+        auto ResolveFinalPath = [&]() -> std::string {
+            if (m_fileDialog.mode == FileDialogMode::SelectFolder) {
+                if (m_fileDialog.selectedNames.size() == 1) {
+                    std::string sub = JoinPosixPath(m_fileDialog.currentDir, m_fileDialog.selectedNames[0]);
+                    if (IsPosixDir(sub)) {
+                        return sub;
+                    }
+                }
+                return m_fileDialog.currentDir;
+            }
+
+            std::string rawName = m_fileDialog.filenameBuf;
+            while (!rawName.empty() && (rawName.back() == ' ' || rawName.back() == '\r' || rawName.back() == '\n')) {
+                rawName.pop_back();
+            }
+            if (rawName.empty()) {
+                if (!m_fileDialog.selectedNames.empty()) {
+                    rawName = m_fileDialog.selectedNames[0];
+                } else {
+                    return "";
+                }
+            }
+
+            std::string candidate = (rawName[0] == '/') ? rawName : JoinPosixPath(m_fileDialog.currentDir, rawName);
+
+            if (isSaveMode) {
+                size_t slash = candidate.find_last_of('/');
+                size_t dot   = candidate.find_last_of('.');
+                if (dot == std::string::npos || (slash != std::string::npos && dot < slash)) {
+                    if (m_fileDialog.mode == FileDialogMode::SaveDemo) candidate += ".lmp";
+                    else if (m_fileDialog.mode == FileDialogMode::SaveCSV) candidate += ".csv";
+                }
+            }
+
+            return candidate;
+        };
+
+        // bottom file name and type selection
+        bool submitTriggered = false;
+        if (m_fileDialog.mode != FileDialogMode::SelectFolder) {
+            ImGui::AlignTextToFramePadding();
+            ImGui::Text("File:");
+            ImGui::SameLine();
+
+            float typeComboWidth = hasPrimaryExtFilter ? 215.0f : 0.0f;
+            float spacing = hasPrimaryExtFilter ? ImGui::GetStyle().ItemSpacing.x : 0.0f;
+            float fileInputWidth = ImGui::GetContentRegionAvail().x - typeComboWidth - spacing;
+
+            ImGui::SetNextItemWidth((std::max)(120.0f, fileInputWidth));
+            if (ImGui::InputText("##FbFilenameInput", m_fileDialog.filenameBuf, sizeof(m_fileDialog.filenameBuf), ImGuiInputTextFlags_EnterReturnsTrue)) {
+                submitTriggered = true;
+            }
+
+            if (hasPrimaryExtFilter) {
+                ImGui::SameLine();
+                const char* filterChoices[2] = { primaryExtDesc, "All Files (*.*)" };
+                int filterIdx = m_fileDialog.showAllFiles ? 1 : 0;
+                ImGui::SetNextItemWidth(typeComboWidth);
+                if (ImGui::Combo("##FbFileTypeCombo", &filterIdx, filterChoices, 2)) {
+                    m_fileDialog.showAllFiles = (filterIdx == 1);
+                    RefreshNonWinFileDialog();
+                }
+            }
+        }
+
+        if (!fileToImmediateConfirm.empty()) {
+            m_fileDialog.selectedNames = { fileToImmediateConfirm };
+            std::strncpy(m_fileDialog.filenameBuf, fileToImmediateConfirm.c_str(), sizeof(m_fileDialog.filenameBuf) - 1);
+            m_fileDialog.filenameBuf[sizeof(m_fileDialog.filenameBuf) - 1] = '\0';
+            submitTriggered = true;
+        }
+
+        ImGui::Separator();
+        if (ImGui::Button(actionLabel, ImVec2(130, 0)) || submitTriggered) {
+            std::string finalPath = ResolveFinalPath();
+            if (!finalPath.empty()) {
+                if (IsPosixDir(finalPath) && m_fileDialog.mode != FileDialogMode::SelectFolder) {
+                    m_fileDialog.currentDir = finalPath;
+                    m_fileDialog.filenameBuf[0] = '\0';
+                    RefreshNonWinFileDialog();
+                } else if (isSaveMode && FileExists(finalPath)) {
+                    m_fileDialog.pendingOverwritePath = finalPath;
+                    m_fileDialog.pendingOverwriteConfirm = true;
+                    ImGui::OpenPopup("Overwrite File?");
+                } else {
+                    ConfirmNonWinFileDialogSelection(finalPath);
+                }
+            }
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel", ImVec2(110, 0))) {
+            m_fileDialog.mode = FileDialogMode::None;
+            ImGui::CloseCurrentPopup();
+        }
+
+        if (m_fileDialog.mode == FileDialogMode::LoadCSVMulti && m_fileDialog.selectedNames.size() > 1) {
+            ImGui::SameLine();
+            ImGui::TextDisabled("(%zu files selected)", m_fileDialog.selectedNames.size());
+        }
+
+        // overwrite confirmation sub-modal
+        if (ImGui::BeginPopupModal("Overwrite File?", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+            ImGui::Text("File already exists:\n%s\n\nOverwrite it?", m_fileDialog.pendingOverwritePath.c_str());
+            ImGui::Separator();
+            if (ImGui::Button("Overwrite", ImVec2(110, 0))) {
+                std::string p = m_fileDialog.pendingOverwritePath;
+                ImGui::CloseCurrentPopup();
+                ConfirmNonWinFileDialogSelection(p);
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Cancel##Overwrite", ImVec2(110, 0))) {
+                m_fileDialog.pendingOverwriteConfirm = false;
+                m_fileDialog.pendingOverwritePath.clear();
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::EndPopup();
+        }
+
+        ImGui::EndPopup();
+    }
+}
+#endif
+
+std::vector<std::string> MainWindow::OpenMultipleCSVDialog() {
+    std::vector<std::string> files;
 #ifdef _WIN32
+    char buf[16384] = "";
+    OPENFILENAMEA ofn;
+    ZeroMemory(&ofn, sizeof(ofn));
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = NULL;
+    ofn.lpstrFilter = "Learning Files (*.csv)\0*.csv\0All Files (*.*)\0*.*\0";
+    ofn.lpstrFile = buf;
+    ofn.nMaxFile = sizeof(buf);
+    ofn.lpstrInitialDir = m_lastDirectory.c_str();
+    ofn.Flags = OFN_EXPLORER | OFN_ALLOWMULTISELECT | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+
+    if (GetOpenFileNameA(&ofn)) {
+        std::string dir(buf);
+        const char* p = buf + dir.size() + 1;
+        if (*p == '\0') {
+            files.push_back(dir);
+            size_t lastSlash = dir.find_last_of("\\/");
+            if (lastSlash != std::string::npos) {
+                m_lastDirectory = dir.substr(0, lastSlash);
+                WriteConfig();
+            }
+        } else {
+            m_lastDirectory = dir;
+            WriteConfig();
+            while (*p != '\0') {
+                std::string name(p);
+                files.push_back(dir + "\\" + name);
+                p += name.size() + 1;
+            }
+        }
+    }
+#else
+    OpenNonWinFileDialog(FileDialogMode::LoadCSVMulti, m_lastDirectory, "");
+#endif
+    return files;
+}
+
+void MainWindow::RenderWallrunLabDialog() {
+    if (m_showWallrunLabDialog) {
+        ImGui::OpenPopup("Diagonal Wallrun Search");
+        m_showWallrunLabDialog = false;
+    }
+
+    ImVec2 workSize = ImGui::GetMainViewport()->WorkSize;
+    ImVec2 center   = ImGui::GetMainViewport()->GetCenter();
+    float modalW    = (std::min)(760.0f, (std::max)(420.0f, workSize.x - 24.0f));
+    float modalH    = (std::min)(540.0f, (std::max)(320.0f, workSize.y - 24.0f));
+    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowSize(ImVec2(modalW, modalH), ImGuiCond_Always);
+
+    if (ImGui::BeginPopupModal("Diagonal Wallrun Search", nullptr, ImGuiWindowFlags_NoResize)) {
+        ImGui::TextColored(ImVec4(1.0f, 0.25f, 0.25f, 1.0f), "Experimental: Only supports vanilla complevels (2, 3, 4) for now.");
+        ImGui::Spacing();
+
+        ImGui::TextColored(ImVec4(0.4f, 0.85f, 1.0f, 1.0f), "Learning File Pool (CSV)");
+        ImGui::Separator();
+        ImGui::TextWrapped("%s", xdre::getTelemetryPriorSummary().c_str());
+
+        if (ImGui::Button("Add Learning File(s)...")) {
+            auto csvList = OpenMultipleCSVDialog();
+            std::ostringstream log;
+            for (const auto& path : csvList) {
+                log << xdre::loadTelemetryPriorCSV(path.c_str(), false);
+            }
+            if (!csvList.empty()) m_wrLogText = log.str();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Reset Data to Default")) {
+            xdre::resetTelemetryPrior();
+            m_wrLogText = "Learning data reset to defaults.";
+        }
+
+        ImGui::Spacing();
+        ImGui::TextColored(ImVec4(0.4f, 1.0f, 0.6f, 1.0f), "Search & Setup Options");
+        ImGui::Separator();
+
+        ImGui::SliderInt("Horizon (tics)", &m_wrParams.horizonTics, 1, 32);
+        ImGui::SliderInt("Beam Width", &m_wrParams.beamWidth, 256, 16384);
+
+        int maxWrThreads = static_cast<int>(std::thread::hardware_concurrency());
+        if (maxWrThreads < 1) maxWrThreads = 16;
+        if (maxWrThreads > 32) maxWrThreads = 32;
+        if (m_wrParams.numThreads <= 0 || m_wrParams.numThreads > maxWrThreads) {
+            m_wrParams.numThreads = maxWrThreads;
+        }
+        ImGui::SliderInt("CPU Threads", &m_wrParams.numThreads, 1, maxWrThreads);
+        m_wrParams.subpixelPrecision = 0; /* enforce 4x4 precision cuz 1x1 sucks */
+
+        ImGui::SliderInt("No Wallrun Tics (setup)", &m_wrParams.setupNoSlideTics, 0, 8);
+
+        ImGui::Checkbox("No Backpedal", &m_wrParams.noBackpedal);
+
+        ImGui::AlignTextToFramePadding();
+        ImGui::Text("Min Turn");
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(100.0f);
+        ImGui::InputInt("##MinTurn", &m_wrParams.minTurn);
+
+        ImGui::SameLine(0.0f, 24.0f);
+        ImGui::AlignTextToFramePadding();
+        ImGui::Text("Max Turn");
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(100.0f);
+        ImGui::InputInt("##MaxTurn", &m_wrParams.maxTurn);
+
+        ImGui::Spacing();
+        ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.4f, 1.0f), "Scoring Weights");
+        ImGui::Separator();
+
+        ImGui::SliderInt("Learning Data Weight (%)", &m_wrParams.weightPrior, 0, 200);
+
+        if (ImGui::Checkbox("Show advanced options", &m_wrShowAdvanced)) {
+            if (!m_wrShowAdvanced) {
+                xdre::WallrunSearchParams defaults{};
+                m_wrParams.weightProgress  = defaults.weightProgress;
+                m_wrParams.weightSpeed     = defaults.weightSpeed;
+                m_wrParams.weightWallBonus = defaults.weightWallBonus;
+                m_wrParams.useTarget       = defaults.useTarget;
+            }
+        }
+
+        if (m_wrShowAdvanced) {
+            ImGui::SliderInt("Arc Weight", &m_wrParams.weightProgress, 0, 64);
+            ImGui::SliderInt("Speed Weight", &m_wrParams.weightSpeed, 0, 64);
+            ImGui::SliderInt("Wall/.000000 Bonus", &m_wrParams.weightWallBonus, 0, 100);
+
+            ImGui::Checkbox("Guide Toward Target (X, Y)", &m_wrParams.useTarget);
+            if (m_wrParams.useTarget) {
+                ImGui::SameLine();
+                ImGui::SetNextItemWidth(110.0f);
+                ImGui::InputFloat("Target X", &m_wrTargetX, 0.0f, 0.0f, "%.2f");
+                ImGui::SameLine();
+                ImGui::SetNextItemWidth(110.0f);
+                ImGui::InputFloat("Target Y", &m_wrTargetY, 0.0f, 0.0f, "%.2f");
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Use Current Pos")) {
+                    m_wrTargetX = static_cast<float>(xdre::getXPos());
+                    m_wrTargetY = static_cast<float>(xdre::getYPos());
+                }
+            }
+        }
+
+        ImGui::Spacing();
+        ImGui::Separator();
+
+        auto SyncParams = [&]() {
+            m_wrParams.targetX = static_cast<double>(m_wrTargetX);
+            m_wrParams.targetY = static_cast<double>(m_wrTargetY);
+        };
+
+        auto SortChains = [&](int mode) {
+            std::sort(m_wrChains.begin(), m_wrChains.end(), [mode](const xdre::WallrunChainCandidate& a, const xdre::WallrunChainCandidate& b) {
+                switch (mode) {
+                    case 1:  return (a.totalSlides != b.totalSlides) ? (a.totalSlides > b.totalSlides) : (a.score > b.score);
+                    case 2:  return a.endSpeed > b.endSpeed;
+                    case 3:  return a.netDist > b.netDist;
+                    case 4:  return a.endX < b.endX;
+                    case 5:  return a.endX > b.endX;
+                    case 6:  return a.endY < b.endY;
+                    case 7:  return a.endY > b.endY;
+                    case 8:  return a.endMomX < b.endMomX;
+                    case 9:  return a.endMomX > b.endMomX;
+                    case 10: return a.endMomY < b.endMomY;
+                    case 11: return a.endMomY > b.endMomY;
+                    case 12: return (a.hasZeroFrac != b.hasZeroFrac) ? (a.hasZeroFrac > b.hasZeroFrac) : (a.netDist > b.netDist);
+                    case 0:
+                    default: return a.score > b.score;
+                }
+            });
+        };
+
+        /* search execution */
+        if (ImGui::Button("Search Chains", ImVec2(150, 0))) {
+            SyncParams();
+            m_wrParams.attemptCount = 1;
+            m_wrParams.applyToDemo = false;
+            std::string searchDiag = xdre::runWallrunSearchMulti(m_wrParams, m_wrChains);
+            if (!m_wrChains.empty()) {
+                SortChains(m_wrSortMode);
+                m_wrSelectedChainIdx = 0;
+                auto splitPos = searchDiag.find("\n\n");
+                std::string headerOnly = (splitPos != std::string::npos) ? searchDiag.substr(0, splitPos + 2) : "";
+                m_wrLogText = headerOnly + xdre::getWallrunChainTrace(m_wrChains[0]);
+            } else {
+                m_wrLogText = searchDiag;
+            }
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Clear Chains", ImVec2(120, 0))) {
+            m_wrChains.clear();
+            m_wrSelectedChainIdx = 0;
+            m_wrLogText = "Cleared stored chains.";
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Close", ImVec2(100, 0))) {
+            ImGui::CloseCurrentPopup();
+        }
+
+        // chain browser
+        if (!m_wrChains.empty()) {
+            ImGui::Spacing();
+            ImGui::TextColored(ImVec4(0.6f, 0.9f, 1.0f, 1.0f), "Surviving Chains (%d unique)", (int)m_wrChains.size());
+            ImGui::Separator();
+
+            if (m_wrSelectedChainIdx < 0) m_wrSelectedChainIdx = 0;
+            if (m_wrSelectedChainIdx >= (int)m_wrChains.size()) m_wrSelectedChainIdx = (int)m_wrChains.size() - 1;
+
+            if (ImGui::Button("< Prev")) {
+                m_wrSelectedChainIdx = (m_wrSelectedChainIdx + (int)m_wrChains.size() - 1) % (int)m_wrChains.size();
+                m_wrLogText = xdre::getWallrunChainTrace(m_wrChains[m_wrSelectedChainIdx]);
+            }
+            ImGui::SameLine();
+            ImGui::Text("Chain %d / %d (Beam #%d)",
+                        m_wrSelectedChainIdx + 1,
+                        (int)m_wrChains.size(),
+                        m_wrChains[m_wrSelectedChainIdx].beamRank);
+            ImGui::SameLine();
+            if (ImGui::Button("Next >")) {
+                m_wrSelectedChainIdx = (m_wrSelectedChainIdx + 1) % (int)m_wrChains.size();
+                m_wrLogText = xdre::getWallrunChainTrace(m_wrChains[m_wrSelectedChainIdx]);
+            }
+            ImGui::SameLine();
+            ImGui::Text("Sort:");
+            ImGui::SameLine();
+            const char* sortModes[] = {
+                "Score", "Total Slides", "End Speed", "Net Dist",
+                "Min X", "Max X", "Min Y", "Max Y",
+                "Min X Mom", "Max X Mom", "Min Y Mom", "Max Y Mom",
+                ".000000"
+            };
+            ImGui::SetNextItemWidth(135.0f);
+            if (ImGui::Combo("##WrSortMode", &m_wrSortMode, sortModes, IM_ARRAYSIZE(sortModes))) {
+                SortChains(m_wrSortMode);
+                m_wrSelectedChainIdx = 0;
+                m_wrLogText = xdre::getWallrunChainTrace(m_wrChains[0]);
+            }
+
+            // virtualized table, runs at ~60 fps
+            if (ImGui::BeginTable("WallrunChainsTable", 6, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY, ImVec2(0, 125.0f))) {
+                ImGui::TableSetupColumn("#", ImGuiTableColumnFlags_WidthFixed, 38.0f);
+                ImGui::TableSetupColumn("End Speed", ImGuiTableColumnFlags_WidthFixed, 76.0f);
+                ImGui::TableSetupColumn("End Mom (X, Y)", ImGuiTableColumnFlags_WidthFixed, 138.0f);
+                ImGui::TableSetupColumn("Net Dist", ImGuiTableColumnFlags_WidthFixed, 68.0f);
+                ImGui::TableSetupColumn("End (X, Y)", ImGuiTableColumnFlags_WidthStretch);
+                ImGui::TableSetupColumn("Slides", ImGuiTableColumnFlags_WidthFixed, 46.0f);
+                ImGui::TableHeadersRow();
+
+                ImGuiListClipper clipper;
+                clipper.Begin(static_cast<int>(m_wrChains.size()));
+                while (clipper.Step()) {
+                    for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i) {
+                        const auto& ch = m_wrChains[i];
+                        ImGui::TableNextRow();
+                        bool isSel = (i == m_wrSelectedChainIdx);
+                        if (isSel) {
+                            ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg0, ImGui::GetColorU32(ImVec4(0.25f, 0.45f, 0.75f, 0.70f)));
+                        }
+
+                        ImGui::TableSetColumnIndex(0);
+                        char idxBuf[16];
+                        snprintf(idxBuf, sizeof(idxBuf), "%d", i + 1);
+                        if (ImGui::Selectable(idxBuf, isSel, ImGuiSelectableFlags_SpanAllColumns)) {
+                            m_wrSelectedChainIdx = i;
+                            m_wrLogText = xdre::getWallrunChainTrace(ch);
+                        }
+
+                        ImGui::TableSetColumnIndex(1);
+                        ImGui::Text("%.3f", ch.endSpeed);
+
+                        ImGui::TableSetColumnIndex(2);
+                        ImGui::Text("(%.3f, %.3f)", ch.endMomX, ch.endMomY);
+
+                        ImGui::TableSetColumnIndex(3);
+                        ImGui::Text("%.2f", ch.netDist);
+
+                        ImGui::TableSetColumnIndex(4);
+                        if (ch.hasZeroFrac) {
+                            ImGui::TextColored(ImVec4(0.35f, 1.0f, 0.45f, 1.0f), "(%.4f, %.4f) [.000000]", ch.endX, ch.endY);
+                        } else {
+                            ImGui::Text("(%.4f, %.4f)", ch.endX, ch.endY);
+                        }
+
+                        ImGui::TableSetColumnIndex(5);
+                        ImGui::Text("%d", ch.totalSlides);
+                    }
+                }
+                ImGui::EndTable();
+            }
+
+            // optional: do autorange bruteforce to end with .000000
+            const char* zeroFracAxes[] = { "Auto (X or Y)", "X Axis Only", "Y Axis Only" };
+            ImGui::SetNextItemWidth(135.0f);
+            ImGui::Combo("##WrZeroFracAxis", &m_wrParams.zeroFracAxis, zeroFracAxes, IM_ARRAYSIZE(zeroFracAxes));
+            ImGui::SameLine();
+            if (ImGui::Button("Snap Selected to .000000 (2t r5 + 3t r3)", ImVec2(265, 0))) {
+                SyncParams();
+                m_wrLogText = xdre::polishWallrunChainZeroFrac(m_wrParams, m_wrChains[m_wrSelectedChainIdx]);
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Apply Selected Chain to Demo", ImVec2(215, 0))) {
+                const auto& selChain = m_wrChains[m_wrSelectedChainIdx];
+                if (xdre::applyWallrunChainToDemo(selChain)) {
+                    if (selChain.baseTic < m_ticMomentumValid.size()) {
+                        std::fill(m_ticMomentumValid.begin() + selChain.baseTic, m_ticMomentumValid.end(), 0);
+                    }
+                    m_wrLogText = "Applied Chain #" + std::to_string(m_wrSelectedChainIdx + 1) + " to demo!\n\n" + xdre::getWallrunChainTrace(selChain);
+                }
+            }
+        }
+
+        ImGui::Spacing();
+        ImGui::InputTextMultiline(
+            "##WallrunLabLog",
+            const_cast<char*>(m_wrLogText.c_str()),
+            m_wrLogText.size() + 1,
+            ImVec2(-1.0f, 145.0f),
+            ImGuiInputTextFlags_ReadOnly
+        );
+		
+#ifndef _WIN32
+        RenderNonWinFileDialog();
+#endif
+
+        ImGui::EndPopup();
+    }
+}
+
+std::string MainWindow::OpenNativeFileDialog(bool isSave) {
+#ifdef _WIN32
+    char filename[MAX_PATH] = "";
     OPENFILENAMEA ofn;
     ZeroMemory(&ofn, sizeof(ofn));
     ofn.lStructSize = sizeof(ofn);
@@ -1811,65 +2895,11 @@ std::string MainWindow::OpenNativeFileDialog(bool isSave) {
         }
     }
 #else
-    char resolvedBuf[PATH_MAX] = "";
-    std::string rawDir = m_lastDirectory.empty() ? "." : m_lastDirectory;
-    std::string initDir;
-    if (realpath(rawDir.c_str(), resolvedBuf) != nullptr) {
-        initDir = resolvedBuf;
-    } else {
-        initDir = GetExeDirectory();
-        if (initDir.empty()) initDir = ".";
-    }
-    if (initDir.back() != '/') initDir += '/';
-
-    auto runDialogCmd = [](const std::string& cmd, char* outBuf, size_t outSize) -> bool {
-        FILE* pipe = popen(cmd.c_str(), "r");
-        if (!pipe) return false;
-        bool gotLine = (fgets(outBuf, static_cast<int>(outSize), pipe) != nullptr);
-        int status = pclose(pipe);
-        return (gotLine && WIFEXITED(status) && WEXITSTATUS(status) == 0);
-    };
-
-    const char* desktop = std::getenv("XDG_CURRENT_DESKTOP");
-    std::string desktopStr = desktop ? desktop : "";
-    for (char& c : desktopStr) {
-        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    }
-
-    bool hasKdialog = (system("command -v kdialog >/dev/null 2>&1") == 0);
-    bool hasZenity  = (system("command -v zenity >/dev/null 2>&1") == 0);
-    bool preferZenity = (desktopStr.find("gnome") != std::string::npos && hasZenity);
-
-    bool ok = false;
-    if (hasKdialog && !preferZenity) {
-        std::string kdialogCmd = isSave
-        ? ("kdialog --title \"Save Demo\" --getsavefilename \"" + initDir + "demo.lmp\" \"*.lmp|Doom Demo Files (*.lmp)\" 2>/dev/null")
-        : ("kdialog --title \"Load Demo\" --getopenfilename \"" + initDir + "\" \"*.lmp|Doom Demo Files (*.lmp)\" 2>/dev/null");
-        ok = runDialogCmd(kdialogCmd, filename, sizeof(filename));
-    } else if (hasZenity) {
-        std::string zenityCmd = isSave
-        ? ("zenity --file-selection --save --confirm-overwrite --title=\"Save Demo\" --filename=\"" + initDir + "demo.lmp\" --file-filter=\"Doom Demo Files (*.lmp) | *.lmp\" --file-filter=\"All Files | *\" 2>/dev/null")
-        : ("zenity --file-selection --title=\"Load Demo\" --filename=\"" + initDir + "\" --file-filter=\"Doom Demo Files (*.lmp) | *.lmp\" --file-filter=\"All Files | *\" 2>/dev/null");
-        ok = runDialogCmd(zenityCmd, filename, sizeof(filename));
-    }
-
-    if (ok) {
-        std::string path(filename);
-        while (!path.empty() && (path.back() == '\n' || path.back() == '\r')) {
-            path.pop_back();
-        }
-        if (!path.empty()) {
-            if (isSave && path.find('.') == std::string::npos) {
-                path += ".lmp";
-            }
-            size_t lastSlash = path.find_last_of('/');
-            if (lastSlash != std::string::npos) {
-                m_lastDirectory = path.substr(0, lastSlash);
-                WriteConfig();
-            }
-            return path;
-        }
-    }
+    OpenNonWinFileDialog(
+        isSave ? FileDialogMode::SaveDemo : FileDialogMode::LoadDemo,
+        m_lastDirectory,
+        isSave ? "demo.lmp" : ""
+    );
 #endif
 
     return "";
@@ -1953,26 +2983,51 @@ void MainWindow::RenderHeaderDialog() {
 
         ImGui::Separator();
         ImGui::Text("Players In Game:");
+
+        // enforce continuous player enabling
+        if (!(m_headerOptions[9] & 1)) m_headerOptions[9] = 1;
+        if (!(m_headerOptions[9] & 2)) m_headerOptions[9] &= ~(4 | 8);
+        if (!(m_headerOptions[9] & 4)) m_headerOptions[9] &= ~8;
+
         bool p1 = (m_headerOptions[9] & 1) != 0;
         bool p2 = (m_headerOptions[9] & 2) != 0;
         bool p3 = (m_headerOptions[9] & 4) != 0;
         bool p4 = (m_headerOptions[9] & 8) != 0;
 
-        if (ImGui::Checkbox("P1", &p1)) {
-            m_headerOptions[9] ^= 1;
-        }
+        ImGui::BeginDisabled();
+        ImGui::Checkbox("P1", &p1);
+        ImGui::EndDisabled();
+
         ImGui::SameLine();
         if (ImGui::Checkbox("P2", &p2)) {
-            m_headerOptions[9] ^= 2;
+            if (p2) {
+                m_headerOptions[9] |= 2;
+            } else {
+                m_headerOptions[9] &= ~(2 | 4 | 8);
+            }
         }
+
         ImGui::SameLine();
+        if (!p2) ImGui::BeginDisabled();
         if (ImGui::Checkbox("P3", &p3)) {
-            m_headerOptions[9] ^= 4;
+            if (p3 && p2) {
+                m_headerOptions[9] |= 4;
+            } else {
+                m_headerOptions[9] &= ~(4 | 8);
+            }
         }
+        if (!p2) ImGui::EndDisabled();
+
         ImGui::SameLine();
+        if (!p3) ImGui::BeginDisabled();
         if (ImGui::Checkbox("P4", &p4)) {
-            m_headerOptions[9] ^= 8;
+            if (p4 && p3) {
+                m_headerOptions[9] |= 8;
+            } else {
+                m_headerOptions[9] &= ~8;
+            }
         }
+        if (!p3) ImGui::EndDisabled();
 
         ImGui::Separator();
         BoolCheckbox("Respawn", m_headerOptions[5]); ImGui::SameLine(155);
@@ -3489,13 +4544,407 @@ void MainWindow::RenderBRSDialog() {
 
         ImGui::Separator();
         ImGui::Text("Results / Log:");
-        ImGui::BeginChild("BRSResultBox", ImVec2(0, 75), true, ImGuiWindowFlags_HorizontalScrollbar);
         if (!m_brsResultDetails.empty()) {
-            ImGui::TextUnformatted(m_brsResultDetails.c_str());
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Copy Log")) {
+                ImGui::SetClipboardText(m_brsResultDetails.c_str());
+            }
+            ImGui::InputTextMultiline(
+                "##BRSResultText",
+                const_cast<char*>(m_brsResultDetails.c_str()),
+                m_brsResultDetails.size() + 1,
+                ImVec2(-1.0f, 110.0f),
+                ImGuiInputTextFlags_ReadOnly
+            );
         } else {
+            ImGui::BeginChild("BRSResultBox", ImVec2(0, 75), true);
             ImGui::TextDisabled("Idle - awaiting search output...");
+            ImGui::EndChild();
+        }
+
+        ImGui::EndPopup();
+    }
+}
+
+void MainWindow::StartFastMoveBRSSearch() {
+    if (m_fmTics.empty()) {
+        m_fmStatusMessage = "Add at least one tic first.";
+        return;
+    }
+
+    int runMinLim    = (m_movementLimit == 0) ? -128 : -50;
+    int runMaxLim    = (m_movementLimit == 0) ?  127 :  50;
+    int strafeMinLim = (m_movementLimit == 0) ? -128 : (m_movementLimit == 1 ? -50 : 0);
+    int strafeMaxLim = (m_movementLimit == 0) ?  127 : (m_movementLimit == 1 ?  50 : 0);
+
+    std::vector<xdre::FastMoveTicSpec> specs;
+    specs.reserve(m_fmTics.size());
+
+    for (const auto& t : m_fmTics) {
+        auto r = BRS_ParseRange(t.runStr, runMinLim, runMaxLim);
+        auto s = BRS_ParseRange(t.strafeStr, strafeMinLim, strafeMaxLim);
+        auto tu = BRS_ParseRange(t.turnStr, -128, 127);
+
+        xdre::FastMoveTicSpec spec{};
+        spec.ticNumber   = t.ticNumber;
+        spec.runStart    = r.first;
+        spec.runEnd      = r.second;
+        spec.strafeStart = s.first;
+        spec.strafeEnd   = s.second;
+        spec.turnStart   = tu.first;
+        spec.turnEnd     = tu.second;
+        spec.buttons     = 0;
+        specs.push_back(spec);
+    }
+
+    auto ParseVal = [](const char* s) -> double {
+        std::string str(s);
+        auto slash = str.find('/');
+        if (slash != std::string::npos) {
+            try {
+                long long intPart = std::stoll(str.substr(0, slash));
+                unsigned long long fracPart = std::stoull(str.substr(slash + 1));
+                double mag = static_cast<double>(std::llabs(intPart)) + (static_cast<double>(fracPart) / 65536.0);
+                return (!str.empty() && str[0] == '-') ? -mag : mag;
+            } catch (...) {
+                return 0.0;
+            }
+        }
+        return std::atof(s);
+    };
+
+    auto ConvertCheck = [&](const BRSCheckItem& src) -> xdre::FastMoveCheck {
+        xdre::FastMoveCheck dst{};
+        dst.active = src.active;
+        dst.op     = src.op;
+        dst.val    = ParseVal(src.val);
+        return dst;
+    };
+
+    xdre::FastMoveParams params{};
+    params.targetTic  = m_fmTargetTic;
+    params.angleType  = m_fmChkAngleType;
+    params.numThreads = m_fmThreads;
+    params.speed      = ConvertCheck(m_fmChkSpeed);
+    params.xPos      = ConvertCheck(m_fmChkX);
+    params.yPos      = ConvertCheck(m_fmChkY);
+    params.zPos      = ConvertCheck(m_fmChkZ);
+    params.xMom      = ConvertCheck(m_fmChkMomX);
+    params.yMom      = ConvertCheck(m_fmChkMomY);
+    params.angle     = ConvertCheck(m_fmChkAngle);
+
+    if (!params.speed.active && !params.xPos.active && !params.yPos.active &&
+        !params.zPos.active && !params.xMom.active && !params.yMom.active && !params.angle.active) {
+        params.speed.active = true;
+        params.speed.op = 7; /* default to max speed */
+    }
+
+    xdre::FastMoveResult res = xdre::runFastMovementBruteForce(specs, params);
+    m_fmResultDetails = res.summary;
+
+    if (res.found) {
+        m_fmStatusMessage = "Got a cigar :)";
+        m_brsInitialTic = res.baseTic;
+        m_brsTargetTic  = (std::max)(res.baseTic, m_fmTargetTic);
+        m_brsPendingWinBaseTic = res.baseTic;
+        m_brsPendingWinCmds.clear();
+        for (const auto& wc : res.winCmds) {
+            int ticIdx = res.baseTic + wc.frame;
+            auto existingRange = xdre::getTicDataRange(ticIdx, ticIdx);
+            unsigned int existingBtns = existingRange.empty() ? wc.buttons : existingRange[0].buttons;
+            m_brsPendingWinCmds.push_back({ wc.frame, wc.forwardmove, wc.sidemove, wc.angleturn, existingBtns });
+        }
+        m_brsPendingReload = true;
+    } else {
+        m_fmStatusMessage = "No cigar, better luck next time.";
+    }
+}
+
+void MainWindow::RenderFastMoveBRSDialog() {
+    if (m_showFastMoveBRSDialog) {
+        ImGui::OpenPopup("Fast Movement Brute-force");
+        m_showFastMoveBRSDialog = false;
+    }
+
+    ImVec2 workSize = ImGui::GetMainViewport()->WorkSize;
+    ImVec2 center   = ImGui::GetMainViewport()->GetCenter();
+    float modalW    = (std::min)(660.0f, (std::max)(420.0f, workSize.x - 24.0f));
+    float modalH    = (std::min)(500.0f, (std::max)(320.0f, workSize.y - 24.0f));
+    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowSize(ImVec2(modalW, modalH), ImGuiCond_Always);
+
+    if (ImGui::BeginPopupModal("Fast Movement Brute-force", nullptr, ImGuiWindowFlags_NoResize)) {
+        ImGui::TextColored(ImVec4(1.0f, 0.25f, 0.25f, 1.0f), "Experimental: Only supports vanilla complevels (2, 3, 4) for now.");
+        ImGui::Spacing();
+
+        ImGui::Columns(2, "FMBRSTopSplit", true);
+        ImGui::SetColumnWidth(0, 330.0f);
+
+        // fm bruteforce tic list
+        ImGui::Text("Tics to Brute-force");
+        ImGui::Separator();
+
+        if (ImGui::Button("Add Tic##FM")) {
+            BRSTicItem item;
+            int startTic = static_cast<int>(xdre::getCurrentTic());
+            int maxTic = static_cast<int>(xdre::getTiclistSize()) - 1;
+            if (maxTic < 0) maxTic = 0;
+            startTic = (std::max)(0, (std::min)(startTic, maxTic));
+
+            if (m_fmTics.empty()) {
+                item.ticNumber = startTic;
+            } else {
+                int candidate = startTic;
+                for (; candidate >= 0; --candidate) {
+                    bool exists = false;
+                    for (const auto& t : m_fmTics) {
+                        if (t.ticNumber == candidate) { exists = true; break; }
+                    }
+                    if (!exists) break;
+                }
+                if (candidate < 0) {
+                    for (candidate = startTic + 1; candidate <= maxTic; ++candidate) {
+                        bool exists = false;
+                        for (const auto& t : m_fmTics) {
+                            if (t.ticNumber == candidate) { exists = true; break; }
+                        }
+                        if (!exists) break;
+                    }
+                }
+                item.ticNumber = (candidate >= 0 && candidate <= maxTic) ? candidate : 0;
+            }
+
+            m_fmTics.push_back(item);
+            std::sort(m_fmTics.begin(), m_fmTics.end(), [](const BRSTicItem& a, const BRSTicItem& b) {
+                return a.ticNumber < b.ticNumber;
+            });
+            for (int i = 0; i < static_cast<int>(m_fmTics.size()); ++i) {
+                if (m_fmTics[i].ticNumber == item.ticNumber) {
+                    m_selectedFMTic = i;
+                    break;
+                }
+            }
+        }
+
+        ImGui::SameLine();
+        if (ImGui::Button("Remove##FM") && m_selectedFMTic >= 0 && m_selectedFMTic < (int)m_fmTics.size()) {
+            m_fmTics.erase(m_fmTics.begin() + m_selectedFMTic);
+            if (m_selectedFMTic >= (int)m_fmTics.size()) m_selectedFMTic = (int)m_fmTics.size() - 1;
+        }
+
+        ImGui::BeginChild("FMTicList", ImVec2(0, 115), true);
+        for (int i = 0; i < (int)m_fmTics.size(); ++i) {
+            char buf[32];
+            snprintf(buf, sizeof(buf), "Tic %d", m_fmTics[i].ticNumber);
+            if (ImGui::Selectable(buf, m_selectedFMTic == i)) {
+                m_selectedFMTic = i;
+            }
         }
         ImGui::EndChild();
+
+        if (m_selectedFMTic >= 0 && m_selectedFMTic < (int)m_fmTics.size()) {
+            auto& tic = m_fmTics[m_selectedFMTic];
+
+            ImGui::AlignTextToFramePadding();
+            ImGui::Text("Tic Index:");
+            ImGui::SameLine(80.0f);
+            ImGui::SetNextItemWidth(90.0f);
+            ImGui::InputInt("##fmticNumber", &tic.ticNumber);
+
+            ImGui::AlignTextToFramePadding();
+            ImGui::Text("Run:");
+            ImGui::SameLine(50.0f);
+            ImGui::SetNextItemWidth(90.0f);
+            ImGui::InputText("##fmrunStr", tic.runStr, sizeof(tic.runStr));
+
+            ImGui::SameLine(165.0f);
+            ImGui::AlignTextToFramePadding();
+            ImGui::Text("Strafe:");
+            ImGui::SameLine(215.0f);
+            ImGui::SetNextItemWidth(90.0f);
+            ImGui::InputText("##fmstrafeStr", tic.strafeStr, sizeof(tic.strafeStr));
+
+            ImGui::AlignTextToFramePadding();
+            ImGui::Text("Turn:");
+            ImGui::SameLine(50.0f);
+            ImGui::SetNextItemWidth(90.0f);
+            ImGui::InputText("##fmturnStr", tic.turnStr, sizeof(tic.turnStr));
+        } else {
+            ImGui::TextDisabled("Select a tic above to configure its ranges.");
+        }
+
+        // fm bruteforce conditions
+        ImGui::NextColumn();
+        ImGui::AlignTextToFramePadding();
+        ImGui::Text("Conditions to match on tic:");
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(70.0f);
+        ImGui::InputInt("##fmtargetTicInput", &m_fmTargetTic, 0, 0);
+        ImGui::Separator();
+
+        const char* ops[] = {"=", "!=", ">=", ">", "<=", "<", "Min", "Max", "acap"};
+        auto RenderCheckRow = [&](const char* label, BRSCheckItem& item, bool allowAcap = false) {
+            ImGui::Checkbox(label, &item.active);
+            ImGui::SameLine(105.0f);
+            ImGui::PushID(label);
+            ImGui::SetNextItemWidth(70.0f);
+            ImGui::Combo("##op", &item.op, ops, allowAcap ? 9 : 8);
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(100.0f);
+            ImGui::InputText("##val", item.val, sizeof(item.val));
+            ImGui::PopID();
+        };
+
+        RenderCheckRow("Speed", m_fmChkSpeed);
+        RenderCheckRow("X Pos", m_fmChkX, true);
+        RenderCheckRow("Y Pos", m_fmChkY, true);
+        RenderCheckRow("Z Pos", m_fmChkZ);
+        RenderCheckRow("X Mom", m_fmChkMomX);
+        RenderCheckRow("Y Mom", m_fmChkMomY);
+
+        ImGui::Checkbox("Angle##FM", &m_fmChkAngle.active);
+        ImGui::SameLine(105.0f);
+        ImGui::PushID("FMAngleCheck");
+        ImGui::SetNextItemWidth(70.0f);
+        ImGui::Combo("##op", &m_fmChkAngle.op, ops, 9);
+        ImGui::SameLine();
+        const char* bfAngleUnits[] = { "LT", "FA", "Deg", "BA" };
+        ImGui::SetNextItemWidth(46.0f);
+        ImGui::Combo("##unit", &m_fmChkAngleType, bfAngleUnits, IM_ARRAYSIZE(bfAngleUnits));
+        ImGui::SameLine();
+        float remainingWidth = 100.0f - 46.0f - ImGui::GetStyle().ItemSpacing.x;
+        ImGui::SetNextItemWidth(remainingWidth);
+        ImGui::InputText("##val", m_fmChkAngle.val, sizeof(m_fmChkAngle.val));
+        ImGui::PopID();
+
+        ImGui::Columns(1);
+        ImGui::Spacing();
+        ImGui::Separator();
+
+        // fm bruteforce autorange
+        ImGui::Text("Auto-Range Configuration");
+        ImGui::AlignTextToFramePadding();
+        ImGui::Text("Preset:");
+        ImGui::SameLine();
+        const char* presets[] = {
+            "Same as source",
+            "1", "2", "3", "4", "5",
+            "Max Range (Pseudo)", "Max Range (True)",
+            "lynx 1 (3 tics)", "lynx 2 (3 tics)", "lynx 3 (8-10 tics)"
+        };
+        ImGui::SetNextItemWidth(155.0f);
+        ImGui::Combo("##FMAutoRangePreset", &m_fmAutoRangePreset, presets, IM_ARRAYSIZE(presets));
+
+        ImGui::SameLine();
+        if (ImGui::Button("Apply Auto-Ranges to Tics##FM")) {
+            int runMax    = (m_movementLimit == 0) ? 127 : 50;
+            int runMin    = (m_movementLimit == 0) ? -128 : -50;
+            int strafeMax = (m_movementLimit == 0) ? 127 : (m_movementLimit == 1 ? 50 : 0);
+            int strafeMin = (m_movementLimit == 0) ? -128 : (m_movementLimit == 1 ? -50 : 0);
+            int turnMax   = 127;
+            int turnMin   = -128;
+
+            std::sort(m_fmTics.begin(), m_fmTics.end(), [](const BRSTicItem& a, const BRSTicItem& b) {
+                return a.ticNumber < b.ticNumber;
+            });
+
+            for (size_t i = 0; i < m_fmTics.size(); ++i) {
+                int targetTic = m_fmTics[i].ticNumber;
+
+                if (m_fmAutoRangePreset == 0) {
+                    int r = (std::max)(runMin, (std::min)(runMax, xdre::getTicRun(targetTic)));
+                    int s = (std::max)(strafeMin, (std::min)(strafeMax, xdre::getTicStrafe(targetTic)));
+                    int t = (std::max)(turnMin, (std::min)(turnMax, xdre::getTicTurn(targetTic)));
+                    snprintf(m_fmTics[i].runStr, sizeof(m_fmTics[i].runStr), "%d", r);
+                    snprintf(m_fmTics[i].strafeStr, sizeof(m_fmTics[i].strafeStr), "%d", s);
+                    snprintf(m_fmTics[i].turnStr, sizeof(m_fmTics[i].turnStr), "%d", t);
+                } else if (m_fmAutoRangePreset >= 1 && m_fmAutoRangePreset <= 5) {
+                    int rad = m_fmAutoRangePreset;
+                    BRS_CalcAutoRange(xdre::getTicRun(targetTic), rad, runMin, runMax, m_fmTics[i].runStr, sizeof(m_fmTics[i].runStr));
+                    BRS_CalcAutoRange(xdre::getTicStrafe(targetTic), rad, strafeMin, strafeMax, m_fmTics[i].strafeStr, sizeof(m_fmTics[i].strafeStr));
+                    BRS_CalcAutoRange(xdre::getTicTurn(targetTic), rad, turnMin, turnMax, m_fmTics[i].turnStr, sizeof(m_fmTics[i].turnStr));
+                } else if (m_fmAutoRangePreset == 6) {
+                    snprintf(m_fmTics[i].runStr, sizeof(m_fmTics[i].runStr), "%d:%d", runMax, runMin);
+                    snprintf(m_fmTics[i].strafeStr, sizeof(m_fmTics[i].strafeStr), "%d:%d", strafeMax, strafeMin);
+                    strcpy(m_fmTics[i].turnStr, "32:-31");
+                } else if (m_fmAutoRangePreset == 7) {
+                    snprintf(m_fmTics[i].runStr, sizeof(m_fmTics[i].runStr), "%d:%d", runMax, runMin);
+                    snprintf(m_fmTics[i].strafeStr, sizeof(m_fmTics[i].strafeStr), "%d:%d", strafeMax, strafeMin);
+                    strcpy(m_fmTics[i].turnStr, "127:-128");
+                } else if (m_fmAutoRangePreset == 8) {
+                    int r = xdre::getTicRun(targetTic);
+                    int s = xdre::getTicStrafe(targetTic);
+                    int t = xdre::getTicTurn(targetTic);
+                    int rLow  = (std::max)(runMin, r - 1), rHigh = (std::min)(runMax, r + 1);
+                    int sLow  = (std::max)(strafeMin, s - 1), sHigh = (std::min)(strafeMax, s + 1);
+                    snprintf(m_fmTics[i].runStr, sizeof(m_fmTics[i].runStr), "%d:%d", (r == runMax) ? rHigh : rLow, (r == runMax) ? rLow : rHigh);
+                    snprintf(m_fmTics[i].strafeStr, sizeof(m_fmTics[i].strafeStr), "%d:%d", (s == strafeMax) ? sHigh : sLow, (s == strafeMax) ? sLow : sHigh);
+                    BRS_CalcAutoRange(t, 8, turnMin, turnMax, m_fmTics[i].turnStr, sizeof(m_fmTics[i].turnStr));
+                } else if (m_fmAutoRangePreset == 9) {
+                    BRS_CalcAutoRange(xdre::getTicRun(targetTic), 1, runMin, runMax, m_fmTics[i].runStr, sizeof(m_fmTics[i].runStr));
+                    BRS_CalcAutoRange(xdre::getTicStrafe(targetTic), 1, strafeMin, strafeMax, m_fmTics[i].strafeStr, sizeof(m_fmTics[i].strafeStr));
+                    BRS_CalcAutoRange(xdre::getTicTurn(targetTic), 6, turnMin, turnMax, m_fmTics[i].turnStr, sizeof(m_fmTics[i].turnStr));
+                } else if (m_fmAutoRangePreset == 10) {
+                    int r = (std::max)(runMin, (std::min)(runMax, xdre::getTicRun(targetTic)));
+                    int s = (std::max)(strafeMin, (std::min)(strafeMax, xdre::getTicStrafe(targetTic)));
+                    snprintf(m_fmTics[i].runStr, sizeof(m_fmTics[i].runStr), "%d", r);
+                    snprintf(m_fmTics[i].strafeStr, sizeof(m_fmTics[i].strafeStr), "%d", s);
+                    BRS_CalcAutoRange(xdre::getTicTurn(targetTic), 1, turnMin, turnMax, m_fmTics[i].turnStr, sizeof(m_fmTics[i].turnStr));
+                }
+            }
+        }
+
+        ImGui::SameLine();
+        const char* limitLabels[] = { "Limit: None (Turbo)", "Limit: Non-Turbo", "Limit: Stroller" };
+        int limIdx = (m_movementLimit >= 0 && m_movementLimit <= 2) ? m_movementLimit : 1;
+        ImGui::TextDisabled("(%s)", limitLabels[limIdx]);
+
+        ImGui::Spacing();
+        int maxFmThreads = static_cast<int>(std::thread::hardware_concurrency());
+        if (maxFmThreads < 1) maxFmThreads = 16;
+        if (maxFmThreads > 32) maxFmThreads = 32;
+        if (m_fmThreads <= 0 || m_fmThreads > maxFmThreads) {
+            m_fmThreads = maxFmThreads;
+        }
+        ImGui::AlignTextToFramePadding();
+        ImGui::Text("CPU Threads:");
+        ImGui::SameLine(100.0f);
+        ImGui::SetNextItemWidth(496.0f);
+        ImGui::SliderInt("##FMCPUThreads", &m_fmThreads, 1, maxFmThreads);
+
+        ImGui::Separator();
+
+        if (ImGui::Button("Start Search##FM", ImVec2(130, 0))) {
+            StartFastMoveBRSSearch();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Close##FM", ImVec2(100, 0))) {
+            ImGui::CloseCurrentPopup();
+        }
+        if (!m_fmStatusMessage.empty()) {
+            ImGui::SameLine();
+            ImGui::TextUnformatted(m_fmStatusMessage.c_str());
+        }
+
+        ImGui::Separator();
+        ImGui::Text("Results / Log:");
+        if (!m_fmResultDetails.empty()) {
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Copy Log##FM")) {
+                ImGui::SetClipboardText(m_fmResultDetails.c_str());
+            }
+            ImGui::InputTextMultiline(
+                "##FMBRSResultText",
+                const_cast<char*>(m_fmResultDetails.c_str()),
+                m_fmResultDetails.size() + 1,
+                ImVec2(-1.0f, 105.0f),
+                ImGuiInputTextFlags_ReadOnly
+            );
+        } else {
+            ImGui::BeginChild("FMBRSResultBox", ImVec2(0, 105.0f), true);
+            ImGui::TextDisabled("Idle - awaiting search output...");
+            ImGui::EndChild();
+        }
 
         ImGui::EndPopup();
     }
@@ -3518,41 +4967,15 @@ std::string MainWindow::OpenSegmentFolderDialog() {
         }
     }
 #else
-    char path[PATH_MAX] = "";
-    std::string initDir = GetExeDirectory();
-    if (initDir.empty()) initDir = ".";
-
-    auto runDialogCmd = [](const std::string& cmd, char* outBuf, size_t outSize) -> bool {
-        FILE* pipe = popen(cmd.c_str(), "r");
-        if (!pipe) return false;
-        bool gotLine = (fgets(outBuf, static_cast<int>(outSize), pipe) != nullptr);
-        int status = pclose(pipe);
-        return (gotLine && WIFEXITED(status) && WEXITSTATUS(status) == 0);
-    };
-
-    bool ok = false;
-    if (system("command -v kdialog >/dev/null 2>&1") == 0) {
-        std::string kdialogCmd = "kdialog --title \"Select DSDA Segment Folder\" --getexistingdirectory \"" + initDir + "\" 2>/dev/null";
-        ok = runDialogCmd(kdialogCmd, path, sizeof(path));
-    } else if (system("command -v zenity >/dev/null 2>&1") == 0) {
-        std::string zenityCmd = "zenity --file-selection --directory --title=\"Select DSDA Segment Folder\" --filename=\"" + initDir + "\" 2>/dev/null";
-        ok = runDialogCmd(zenityCmd, path, sizeof(path));
-    }
-
-    if (ok) {
-        std::string res(path);
-        while (!res.empty() && (res.back() == '\n' || res.back() == '\r')) {
-            res.pop_back();
-        }
-        return res;
-    }
+    std::string startDir = (m_segmentDirPath[0] != '\0') ? m_segmentDirPath : GetExeDirectory();
+    OpenNonWinFileDialog(FileDialogMode::SelectFolder, startDir, "");
 #endif
     return "";
 }
 
 std::string MainWindow::OpenSegmentConfigDialog() {
-    char filename[MAX_PATH] = "";
 #ifdef _WIN32
+    char filename[MAX_PATH] = "";
     OPENFILENAMEA ofn;
     ZeroMemory(&ofn, sizeof(ofn));
     ofn.lStructSize = sizeof(ofn);
@@ -3567,33 +4990,8 @@ std::string MainWindow::OpenSegmentConfigDialog() {
         return std::string(filename);
     }
 #else
-    std::string initDir = GetExeDirectory();
-    if (initDir.empty()) initDir = ".";
-
-    auto runDialogCmd = [](const std::string& cmd, char* outBuf, size_t outSize) -> bool {
-        FILE* pipe = popen(cmd.c_str(), "r");
-        if (!pipe) return false;
-        bool gotLine = (fgets(outBuf, static_cast<int>(outSize), pipe) != nullptr);
-        int status = pclose(pipe);
-        return (gotLine && WIFEXITED(status) && WEXITSTATUS(status) == 0);
-    };
-
-    bool ok = false;
-    if (system("command -v kdialog >/dev/null 2>&1") == 0) {
-        std::string kdialogCmd = "kdialog --title \"Select Config File\" --getopenfilename \"" + initDir + "\" \"*.cfg|DSDA Config Files (*.cfg)\" 2>/dev/null";
-        ok = runDialogCmd(kdialogCmd, filename, sizeof(filename));
-    } else if (system("command -v zenity >/dev/null 2>&1") == 0) {
-        std::string zenityCmd = "zenity --file-selection --title=\"Select Config File\" --filename=\"" + initDir + "\" --file-filter=\"DSDA Config Files (*.cfg) | *.cfg\" --file-filter=\"All Files | *\" 2>/dev/null";
-        ok = runDialogCmd(zenityCmd, filename, sizeof(filename));
-    }
-
-    if (ok) {
-        std::string res(filename);
-        while (!res.empty() && (res.back() == '\n' || res.back() == '\r')) {
-            res.pop_back();
-        }
-        return res;
-    }
+    std::string startDir = (m_segmentDirPath[0] != '\0') ? m_segmentDirPath : GetExeDirectory();
+    OpenNonWinFileDialog(FileDialogMode::SelectConfig, startDir, "");
 #endif
     return "";
 }
@@ -4060,6 +5458,10 @@ void MainWindow::RenderSegmentDialog() {
                 m_segmentStatusMessage = "No segment output demo found.";
             }
         }
+		
+#ifndef _WIN32
+        RenderNonWinFileDialog();
+#endif
 
         ImGui::EndPopup();
     }

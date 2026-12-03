@@ -14,6 +14,8 @@ set(XDRE_SOURCES
     src/xdre.cpp
     src/ldre_c.c
     src/dsda_compat.c
+    src/sim_move.c
+    src/sim_wallrun.c
 
     # ImGui core
     imgui/imgui.cpp
@@ -87,9 +89,51 @@ target_include_directories(xdre PRIVATE
 
 target_compile_definitions(xdre PRIVATE
     XDRE=1
-    PACKAGE_STRING="LDRE beta v0.6"
+    PACKAGE_STRING="LDRE beta v0.7"
     HAVE_CONFIG_H
 )
+
+# openmp config
+set(XDRE_OPENMP_LIBS "")
+set(XDRE_LIBOMP_DLL "")
+if(MSVC AND (CMAKE_C_COMPILER_ID MATCHES "Clang" OR CMAKE_CXX_COMPILER_ID MATCHES "Clang"))
+    get_filename_component(_clang_bin_dir "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    get_filename_component(_llvm_root_dir "${_clang_bin_dir}" DIRECTORY)
+
+    find_library(CLANG_CL_LIBOMP_LIB
+        NAMES libomp
+        HINTS "${_llvm_root_dir}/lib" "${_clang_bin_dir}"
+    )
+    find_file(CLANG_CL_LIBOMP_DLL
+        NAMES libomp.dll
+        HINTS "${_clang_bin_dir}" "${_llvm_root_dir}/bin"
+    )
+
+    if(CLANG_CL_LIBOMP_LIB)
+        target_compile_options(xdre PRIVATE /clang:-fopenmp)
+        set(XDRE_OPENMP_LIBS "${CLANG_CL_LIBOMP_LIB}")
+        if(CLANG_CL_LIBOMP_DLL)
+            set(XDRE_LIBOMP_DLL "${CLANG_CL_LIBOMP_DLL}")
+        endif()
+    else()
+        message(WARNING "clang-cl detected, but libomp.lib was not found near ${_llvm_root_dir}; falling back to find_package(OpenMP)")
+        find_package(OpenMP)
+        if(OpenMP_C_FOUND)
+            list(APPEND XDRE_OPENMP_LIBS OpenMP::OpenMP_C)
+        endif()
+        if(OpenMP_CXX_FOUND)
+            list(APPEND XDRE_OPENMP_LIBS OpenMP::OpenMP_CXX)
+        endif()
+    endif()
+else()
+    find_package(OpenMP)
+    if(OpenMP_C_FOUND)
+        list(APPEND XDRE_OPENMP_LIBS OpenMP::OpenMP_C)
+    endif()
+    if(OpenMP_CXX_FOUND)
+        list(APPEND XDRE_OPENMP_LIBS OpenMP::OpenMP_CXX)
+    endif()
+endif()
 
 # distinctive compiler flags for platforms
 if(MSVC)
@@ -156,6 +200,7 @@ endif()
 target_link_libraries(xdre PRIVATE
     dsda-doom-core-xdre
     ${XDRE_SDL2_TARGET}
+    ${XDRE_OPENMP_LIBS}
 )
 
 if(WIN32)
@@ -172,6 +217,16 @@ if(WIN32)
         set_target_properties(xdre PROPERTIES LINK_FLAGS "/SUBSYSTEM:CONSOLE /OPT:REF /OPT:ICF")
     else()
         set_target_properties(xdre PROPERTIES LINK_FLAGS "-mconsole")
+    endif()
+
+    if(XDRE_LIBOMP_DLL)
+        add_custom_command(TARGET xdre POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:xdre>"
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${XDRE_LIBOMP_DLL}"
+                "$<TARGET_FILE_DIR:xdre>/libomp.dll"
+            COMMENT "Copying libomp.dll to xdre target directory"
+        )
     endif()
 endif()
 

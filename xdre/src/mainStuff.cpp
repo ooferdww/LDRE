@@ -283,63 +283,133 @@ int main(int argc, char** argv) {
     const Uint32 guiWinID  = SDL_GetWindowID(guiWindow);
     const Uint32 doomWinID = sdl_window ? SDL_GetWindowID(sdl_window) : 0;
 
-    // main loop
-    while (mainWindow.IsRunning()) {
-        SDL_Event event;
-        while (SDL_PollEvent(&event)) {
-            Uint32 evWinID = 0;
-            if (event.type == SDL_WINDOWEVENT) evWinID = event.window.windowID;
-            else if (event.type == SDL_KEYDOWN || event.type == SDL_KEYUP) evWinID = event.key.windowID;
-            else if (event.type == SDL_TEXTINPUT || event.type == SDL_TEXTEDITING) evWinID = event.text.windowID;
-            else if (event.type == SDL_MOUSEMOTION) evWinID = event.motion.windowID;
-            else if (event.type == SDL_MOUSEBUTTONDOWN || event.type == SDL_MOUSEBUTTONUP) evWinID = event.button.windowID;
-            else if (event.type == SDL_MOUSEWHEEL) evWinID = event.wheel.windowID;
+    // main loop, this thing sucks
+    auto handleSingleEvent = [&](const SDL_Event& ev, bool& outGuiEvent, bool& outButtonEdge, bool& outDoomExpose) {
+        Uint32 evWinID = 0;
+        if (ev.type == SDL_WINDOWEVENT) evWinID = ev.window.windowID;
+        else if (ev.type == SDL_KEYDOWN || ev.type == SDL_KEYUP) evWinID = ev.key.windowID;
+        else if (ev.type == SDL_TEXTINPUT || ev.type == SDL_TEXTEDITING) evWinID = ev.text.windowID;
+        else if (ev.type == SDL_MOUSEMOTION) evWinID = ev.motion.windowID;
+        else if (ev.type == SDL_MOUSEBUTTONDOWN || ev.type == SDL_MOUSEBUTTONUP) evWinID = ev.button.windowID;
+        else if (ev.type == SDL_MOUSEWHEEL) evWinID = ev.wheel.windowID;
 
-            if (evWinID == 0 || evWinID == guiWinID) {
-                ImGui_ImplSDL2_ProcessEvent(&event);
+        if (evWinID == 0 || evWinID == guiWinID) {
+            ImGui_ImplSDL2_ProcessEvent(&ev);
+            outGuiEvent = true;
+            if (ev.type == SDL_MOUSEBUTTONDOWN || ev.type == SDL_MOUSEBUTTONUP) {
+                outButtonEdge = true;
             }
-
-            if (doomWinID != 0 && evWinID == doomWinID && event.type == SDL_MOUSEBUTTONDOWN) {
+        } else if (doomWinID != 0 && evWinID == doomWinID) {
+            if (ev.type == SDL_MOUSEBUTTONDOWN) {
                 SDL_RaiseWindow(guiWindow);
                 SDL_SetWindowInputFocus(guiWindow);
                 SDL_StartTextInput();
+                outGuiEvent = true;
+                outButtonEdge = true;
+            } else if (ev.type == SDL_WINDOWEVENT &&
+                       (ev.window.event == SDL_WINDOWEVENT_EXPOSED ||
+                        ev.window.event == SDL_WINDOWEVENT_MOVED ||
+                        ev.window.event == SDL_WINDOWEVENT_RESIZED)) {
+                outDoomExpose = true;
             }
+        }
 
-            if (event.type == SDL_QUIT) {
-                mainWindow.RequestExit();
-            } else if (event.type == SDL_WINDOWEVENT) {
-                if (event.window.event == SDL_WINDOWEVENT_CLOSE) {
-                    Uint32 winId = event.window.windowID;
-                    if (winId == guiWinID || (doomWinID != 0 && winId == doomWinID)) {
-                        mainWindow.RequestExit();
+        if (ev.type == SDL_QUIT) {
+            mainWindow.RequestExit();
+        } else if (ev.type == SDL_WINDOWEVENT) {
+            if (ev.window.event == SDL_WINDOWEVENT_CLOSE) {
+                Uint32 winId = ev.window.windowID;
+                if (winId == guiWinID || (doomWinID != 0 && winId == doomWinID)) {
+                    mainWindow.RequestExit();
+                }
+            } else if (ev.window.event == SDL_WINDOWEVENT_FOCUS_LOST &&
+                       ev.window.windowID == guiWinID) {
+                ImGui::GetIO().ClearInputKeys();
+                ImGui::GetIO().InputQueueCharacters.clear();
+            }
+        }
+    };
+
+    Uint64 lastInputMs     = SDL_GetTicks64();
+    Uint64 lastGuiRenderMs = 0;
+    Uint64 lastDoomPumpMs  = 0;
+
+    while (mainWindow.IsRunning()) {
+        Uint64 frameStartMs = SDL_GetTicks64();
+        bool inputActive = (frameStartMs - lastInputMs) < 350;
+        int waitTimeoutMs = inputActive ? 16 : 100;
+
+        bool hadGuiEvent  = false;
+        bool hadButtonEdge = false;
+        bool hadDoomExpose = false;
+
+        SDL_Event event;
+        if (SDL_WaitEventTimeout(&event, waitTimeoutMs)) {
+            handleSingleEvent(event, hadGuiEvent, hadButtonEdge, hadDoomExpose);
+
+            // drain remaining events but stop after mouse press/release
+            if (!hadButtonEdge) {
+                while (SDL_PollEvent(&event)) {
+                    handleSingleEvent(event, hadGuiEvent, hadButtonEdge, hadDoomExpose);
+                    if (hadButtonEdge) {
+                        break;
                     }
-                } else if (event.window.event == SDL_WINDOWEVENT_FOCUS_LOST &&
-                           event.window.windowID == guiWinID) {
-                    ImGui::GetIO().ClearInputKeys();
-                    ImGui::GetIO().InputQueueCharacters.clear();
                 }
             }
         }
 
-        // advance tick
-        xdre::doSdlEvents();
+        Uint64 nowMs = SDL_GetTicks64();
+        if (hadGuiEvent) {
+            lastInputMs = nowMs;
+            inputActive = true;
+        }
 
-        // render imgui frame
-        ImGui_ImplSDLRenderer2_NewFrame();
-        ImGui_ImplSDL2_NewFrame();
-        ImGui::NewFrame();
+        // pump dsda-doom window when activity is detected
+        if (hadDoomExpose || (inputActive && (nowMs - lastDoomPumpMs) >= 28) || (nowMs - lastDoomPumpMs) >= 100) {
+            xdre::doSdlEvents();
+            lastDoomPumpMs = nowMs;
 
-        ImGui::SetNextWindowPos(ImVec2(0, 0));
-        ImGui::SetNextWindowSize(io.DisplaySize);
-        mainWindow.Render();
+            // immediately feed any gui events into imgui
+            if (!hadButtonEdge) {
+                while (SDL_PollEvent(&event)) {
+                    handleSingleEvent(event, hadGuiEvent, hadButtonEdge, hadDoomExpose);
+                    if (hadGuiEvent) {
+                        lastInputMs = SDL_GetTicks64();
+                        inputActive = true;
+                    }
+                    if (hadButtonEdge) {
+                        break;
+                    }
+                }
+            }
+        }
 
-        ImGui::Render();
-        SDL_SetRenderDrawColor(guiRenderer, 26, 26, 31, 255);
-        SDL_RenderClear(guiRenderer);
-        ImGui_ImplSDLRenderer2_RenderDrawData(ImGui::GetDrawData(), guiRenderer);
+        // render imgui when activity is detected or on 250 ms heartbeat
+        nowMs = SDL_GetTicks64();
+        bool shouldRender = hadGuiEvent || inputActive || ((nowMs - lastGuiRenderMs) >= 250);
+        if (shouldRender) {
+            ImGui_ImplSDLRenderer2_NewFrame();
+            ImGui_ImplSDL2_NewFrame();
+            ImGui::NewFrame();
 
-        SDL_RenderPresent(guiRenderer);
-		SDL_Delay(8);
+            ImGui::SetNextWindowPos(ImVec2(0, 0));
+            ImGui::SetNextWindowSize(io.DisplaySize);
+            mainWindow.Render();
+
+            ImGui::Render();
+            SDL_SetRenderDrawColor(guiRenderer, 26, 26, 31, 255);
+            SDL_RenderClear(guiRenderer);
+            ImGui_ImplSDLRenderer2_RenderDrawData(ImGui::GetDrawData(), guiRenderer);
+
+            SDL_RenderPresent(guiRenderer);
+            lastGuiRenderMs = nowMs;
+        }
+
+        // keep render capped at ~60 fps during motion
+        Uint64 elapsedMs = SDL_GetTicks64() - frameStartMs;
+        if (inputActive && !hadButtonEdge && elapsedMs < 16 && !SDL_PollEvent(nullptr)) {
+            SDL_Delay(static_cast<Uint32>(16 - elapsedMs));
+        }
     }
 
     // save final window coordinates (space if minimized)

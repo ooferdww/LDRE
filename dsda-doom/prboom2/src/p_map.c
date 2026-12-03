@@ -1899,6 +1899,11 @@ static mobj_t*   slidemo;
 static fixed_t   tmxmove;
 static fixed_t   tmymove;
 
+int ldre_last_slide_line = -1;
+int ldre_slide_count = 0;
+fixed_t ldre_pre_slide_momx = 0;
+fixed_t ldre_pre_slide_momy = 0;
+
 //
 // P_HitSlideLine
 // Adjusts the xmove / ymove
@@ -2135,6 +2140,17 @@ void P_SlideMove(mobj_t *mo)
             mo->momx = mo->momy = 0;
 
       break;
+    }
+	
+	if (mo->player && mo->player == &players[displayplayer] && bestslideline && lines)
+    {
+      if (ldre_slide_count == 0)
+      {
+        ldre_pre_slide_momx = mo->momx;
+        ldre_pre_slide_momy = mo->momy;
+      }
+      ldre_last_slide_line = (int)(bestslideline - lines);
+      ldre_slide_count++;
     }
 
     // fudge a bit to make sure it doesn't hit

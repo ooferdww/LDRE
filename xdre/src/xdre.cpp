@@ -6,6 +6,10 @@
 #include <algorithm>
 #include <cmath>
 #include <sstream>
+#include <chrono>
+#include <atomic>
+#include <limits>
+#include <cstdint>
 #include "xdre.hpp"
 
 extern "C" {
@@ -15,6 +19,7 @@ extern "C" {
     #include "doomstat.h"
     #include "d_ticcmd.h"
     #include "ldre_c.h"
+	#include "sim_wallrun.h"
 	#include "dsda/configuration.h"
 	#include "hu_stuff.h"
     #include "st_stuff.h"
@@ -359,6 +364,7 @@ void goForward(int numTics) {
         xUseSuccess = 0;
         xLineCrossed = 0;
         xDoneDamage = 0;
+		x_resetTelemetryTicCounters();
 
         /* lock savepoints to only happen inside level state */
         if (gamestate == GS_LEVEL) {
@@ -1639,6 +1645,824 @@ void xdre::toggleThingIndex() {
 
 bool xdre::getThingIndex() {
     return x_getThingIndex() ? true : false;
+}
+
+/* sim stuff */
+bool xdre::exportTelemetryCSV(const char* filepath) {
+    if (!filepath || filepath[0] == '\0') return false;
+    const auto& curTics = tics[displayplayer];
+    if (curTics.empty()) return false;
+
+    std::FILE* out = std::fopen(filepath, "w");
+    if (!out) return false;
+
+    unsigned int savedTic = getCurrentTic();
+    int divisor = longtics ? 1 : 256;
+
+    std::fprintf(out,
+        "tic,map,leveltime,fwd,str,turn,btns,"
+        "x_fix,y_fix,z_fix,floorz_fix,x,y,z,"
+        "momx_fix,momy_fix,momz_fix,momx,momy,speed,"
+        "dx,dy,dist_moved,half_step,is_airborne,ledge_launch,"
+        "angle_bam,fineangle,angle_deg,move_dir_deg,pre_slide_dir_deg,"
+        "slide_count,slide_line,wall_angle_deg,attack_angle_deg\n");
+
+    /* rewind to tic 0 */
+    x_clearMapSavepoints();
+    x_clearUserSavepoint();
+    rewindDemoToStart();
+
+    int prevAirborne = 0;
+    int prevMap = -1;
+
+    for (std::size_t i = 0; i < curTics.size(); ++i) {
+        xUseSuccess = 0;
+        xLineCrossed = 0;
+        xDoneDamage = 0;
+        x_resetTelemetryTicCounters();
+
+        makeCmds();
+        G_Ticker();
+        ++gametic;
+
+        xTelemetrySample_t s{};
+        x_getTelemetrySample(&s);
+        if (!s.valid) continue;
+
+        if (s.map != prevMap) {
+            prevAirborne = 0;
+            prevMap = s.map;
+        }
+
+        int ledgeLaunch = (!prevAirborne && s.is_airborne) ? 1 : 0;
+        prevAirborne = s.is_airborne;
+
+        const ticcmd_t& cmd = curTics[i];
+        double x = s.x_fixed / static_cast<double>(FRACUNIT);
+        double y = s.y_fixed / static_cast<double>(FRACUNIT);
+        double z = s.z_fixed / static_cast<double>(FRACUNIT);
+        double momx = s.momx_fixed / static_cast<double>(FRACUNIT);
+        double momy = s.momy_fixed / static_cast<double>(FRACUNIT);
+        double speed = std::sqrt(momx * momx + momy * momy);
+
+        double dx = (s.x_fixed - s.prev_x_fixed) / static_cast<double>(FRACUNIT);
+        double dy = (s.y_fixed - s.prev_y_fixed) / static_cast<double>(FRACUNIT);
+        double distMoved = std::sqrt(dx * dx + dy * dy);
+
+        int halfStep = (std::abs(s.momx_fixed) > 15 * FRACUNIT || std::abs(s.momy_fixed) > 15 * FRACUNIT) ? 1 : 0;
+        unsigned int fineAngle = (s.angle_bam >> 19) & 8191u;
+        double angleDeg = (static_cast<double>(s.angle_bam) / 4294967296.0) * 360.0;
+
+        double moveDirDeg = 0.0;
+        if (std::abs(dx) > 1e-9 || std::abs(dy) > 1e-9) {
+            moveDirDeg = std::atan2(dy, dx) * (180.0 / X_PI);
+            if (moveDirDeg < 0.0) moveDirDeg += 360.0;
+        }
+
+        double preSlideDirDeg = moveDirDeg;
+        if (s.slide_line >= 0 && (s.pre_slide_momx_fixed != 0 || s.pre_slide_momy_fixed != 0)) {
+            double pmx = s.pre_slide_momx_fixed / static_cast<double>(FRACUNIT);
+            double pmy = s.pre_slide_momy_fixed / static_cast<double>(FRACUNIT);
+            preSlideDirDeg = std::atan2(pmy, pmx) * (180.0 / X_PI);
+            if (preSlideDirDeg < 0.0) preSlideDirDeg += 360.0;
+        }
+
+        double attackAngleDeg = 0.0;
+        if (s.slide_line >= 0) {
+            double diff = std::fmod(std::abs(preSlideDirDeg - s.wall_angle_deg), 180.0);
+            if (diff > 90.0) diff = 180.0 - diff;
+            attackAngleDeg = diff;
+        }
+
+        std::fprintf(out,
+            "%zu,%d,%d,%d,%d,%d,%u,"
+            "%d,%d,%d,%d,%.6f,%.6f,%.2f,"
+            "%d,%d,%d,%.6f,%.6f,%.6f,"
+            "%.6f,%.6f,%.6f,%d,%d,%d,"
+            "%u,%u,%.4f,%.4f,%.4f,"
+            "%d,%d,%.4f,%.4f\n",
+            i, s.map, s.leveltime,
+            static_cast<int>(cmd.forwardmove),
+            static_cast<int>(cmd.sidemove),
+            static_cast<int>(cmd.angleturn / divisor),
+            static_cast<unsigned int>(cmd.buttons),
+            s.x_fixed, s.y_fixed, s.z_fixed, s.floorz_fixed, x, y, z,
+            s.momx_fixed, s.momy_fixed, s.momz_fixed, momx, momy, speed,
+            dx, dy, distMoved, halfStep, s.is_airborne, ledgeLaunch,
+            s.angle_bam, fineAngle, angleDeg, moveDirDeg, preSlideDirDeg,
+            s.slide_count, s.slide_line, s.wall_angle_deg, attackAngleDeg);
+    }
+
+    std::fclose(out);
+
+    /* restore og demo position */
+    x_clearMapSavepoints();
+    x_clearUserSavepoint();
+    rewindDemoToStart();
+    if (savedTic + 1 > 0) {
+        goForward(static_cast<int>(savedTic + 1));
+    }
+    display();
+    return true;
+}
+
+std::string xdre::verifySimParity() {
+    const auto& curTics = tics[displayplayer];
+    if (curTics.empty()) {
+        return "No demo tics loaded.";
+    }
+
+    unsigned int savedTic = getCurrentTic();
+
+    x_clearMapSavepoints();
+    x_clearUserSavepoint();
+    rewindDemoToStart();
+
+    xSimMapOwner_t mapOwner{};
+    SimPlayerState simState{};
+    int builtMap = -1;
+    int ticsChecked = 0;
+    int mismatches = 0;
+    std::ostringstream report;
+
+    for (std::size_t i = 0; i < curTics.size(); ++i) {
+        /* rebuild snapshot whenever entering a new map or on tic 0 */
+        if (gamestate == GS_LEVEL && (builtMap != gamemap || i == 0)) {
+            x_freeSimMapSnapshot(&mapOwner);
+            if (!x_buildSimMapSnapshot(&mapOwner) || !x_captureSimPlayerState(&simState)) {
+                x_freeSimMapSnapshot(&mapOwner);
+                return "Failed to build SimMapSnapshot.";
+            }
+            builtMap = gamemap;
+        }
+
+        const ticcmd_t& rawCmd = curTics[i];
+        SimTicCmd simCmd{};
+        simCmd.forwardmove = rawCmd.forwardmove;
+        simCmd.sidemove    = rawCmd.sidemove;
+        simCmd.angleturn   = rawCmd.angleturn;
+        simCmd.buttons     = rawCmd.buttons;
+		
+		/* keep dynamic sector heights synced during replay verification */
+     if (gamestate == GS_LEVEL && builtMap == gamemap) {
+         x_syncSimMapSectors(&mapOwner);
+     }
+
+        /* step isolated simulator */
+        if (gamestate == GS_LEVEL && builtMap == gamemap) {
+            Sim_StepTic(&mapOwner.snap, &simState, simCmd);
+        }
+
+        /* step live dsda-doom */
+        xUseSuccess = 0;
+        xLineCrossed = 0;
+        xDoneDamage = 0;
+        x_resetTelemetryTicCounters();
+
+        makeCmds();
+        G_Ticker();
+        ++gametic;
+
+        if (gamestate != GS_LEVEL || builtMap != gamemap) {
+            builtMap = -1;
+            continue;
+        }
+
+        SimPlayerState liveState{};
+        if (!x_captureSimPlayerState(&liveState)) continue;
+
+        ++ticsChecked;
+
+        if (simState.x != liveState.x ||
+            simState.y != liveState.y ||
+            simState.z != liveState.z ||
+            simState.momx != liveState.momx ||
+            simState.momy != liveState.momy ||
+            simState.momz != liveState.momz ||
+            simState.angle != liveState.angle) {
+
+            if (mismatches < 10) {
+             report << "Mismatch at tic " << i << ":\n"
+                    << "  pos  sim=(" << simState.x << ", " << simState.y << ", " << simState.z << ")"
+                    << " live=(" << liveState.x << ", " << liveState.y << ", " << liveState.z << ")\n"
+                    << "  mom  sim=(" << simState.momx << ", " << simState.momy << ", " << simState.momz << ")"
+                    << " live=(" << liveState.momx << ", " << liveState.momy << ", " << liveState.momz << ")\n"
+                    << "  flr  sim=" << simState.floorz << " live=" << liveState.floorz << "\n"
+                    << "  ang  sim=" << simState.angle << " live=" << liveState.angle << "\n";
+         }
+            ++mismatches;
+            /* re-sync state so discrepancies can be inspected */
+            simState = liveState;
+        }
+    }
+
+    x_freeSimMapSnapshot(&mapOwner);
+
+    /* restore playback cursor */
+    x_clearMapSavepoints();
+    x_clearUserSavepoint();
+    rewindDemoToStart();
+    if (savedTic + 1 > 0) {
+        goForward(static_cast<int>(savedTic + 1));
+    }
+    display();
+
+    if (mismatches == 0) {
+        return "0-LSB PARITY PASS: " + std::to_string(ticsChecked) + " / " + std::to_string(ticsChecked) + " tics matched bit-for-bit!";
+    }
+    return "PARITY MISMATCHES: " + std::to_string(mismatches) + " / " + std::to_string(ticsChecked) + " tics:\n" + report.str();
+}
+
+static SimTelemetryPrior s_telemetryPrior{};
+static bool s_telemetryPriorInit = false;
+static const char* kPriorCacheFile = "tas_prior.bin";
+
+static void ensurePriorLoaded() {
+    if (!s_telemetryPriorInit) {
+        Sim_InitDefaultPrior(&s_telemetryPrior);
+        Sim_LoadPrior(&s_telemetryPrior, kPriorCacheFile);
+        s_telemetryPriorInit = true;
+    }
+}
+
+void xdre::resetTelemetryPrior() {
+    Sim_InitDefaultPrior(&s_telemetryPrior);
+    s_telemetryPriorInit = true;
+    Sim_SavePrior(&s_telemetryPrior, kPriorCacheFile);
+}
+
+std::string xdre::getTelemetryPriorSummary() {
+    ensurePriorLoaded();
+    std::ostringstream oss;
+    oss << "Pooled Prior: " << s_telemetryPrior.trained_rows << " tics across "
+        << s_telemetryPrior.files_loaded << " CSV file(s) (saved in tas_prior.bin)";
+    return oss.str();
+}
+
+std::string xdre::loadTelemetryPriorCSV(const char* filepath, bool resetExisting) {
+    ensurePriorLoaded();
+    if (resetExisting) {
+        Sim_InitDefaultPrior(&s_telemetryPrior);
+    }
+    int32_t rows = Sim_TrainPriorFromCSV(&s_telemetryPrior, filepath);
+    if (rows < 0) {
+        return std::string("Failed to open/parse learning file: ") + (filepath ? filepath : "");
+    }
+    Sim_SavePrior(&s_telemetryPrior, kPriorCacheFile);
+
+    std::ostringstream oss;
+    oss << "Ingested " << rows << " rows from CSV.\n" << getTelemetryPriorSummary() << "\n";
+    return oss.str();
+}
+
+static void computeWallrunChainMetrics(
+    const SimMapSnapshot* map,
+    const SimPlayerState& startState,
+    unsigned int baseInsertTic,
+    xdre::WallrunChainCandidate& chain
+) {
+    SimPlayerState traceSt = startState;
+    int totalSlides = 0;
+
+    for (size_t i = 0; i < chain.cmds.size(); ++i) {
+        SimTicCmd c{};
+        c.forwardmove = chain.cmds[i].forwardmove;
+        c.sidemove    = chain.cmds[i].sidemove;
+        c.angleturn   = chain.cmds[i].angleturn;
+        c.buttons     = chain.cmds[i].buttons;
+        Sim_StepTic(map, &traceSt, c);
+        totalSlides += traceSt.slide_count;
+    }
+
+    chain.startX      = startState.x / 65536.0;
+    chain.startY      = startState.y / 65536.0;
+    chain.endX        = traceSt.x / 65536.0;
+    chain.endY        = traceSt.y / 65536.0;
+    chain.startSpeed  = std::hypot(startState.momx / 65536.0, startState.momy / 65536.0);
+    chain.endSpeed    = std::hypot(traceSt.momx / 65536.0, traceSt.momy / 65536.0);
+    chain.endMomX     = traceSt.momx / 65536.0;
+    chain.endMomY     = traceSt.momy / 65536.0;
+    chain.netDist     = std::hypot((traceSt.x - startState.x) / 65536.0, (traceSt.y - startState.y) / 65536.0);
+    chain.totalSlides = totalSlides;
+    chain.hasZeroFrac = (((traceSt.x & 0xFFFF) == 0) || ((traceSt.y & 0xFFFF) == 0));
+    chain.baseTic     = baseInsertTic;
+    chain.traceLog.clear();
+}
+
+std::string xdre::getWallrunChainTrace(const WallrunChainCandidate& chain) {
+    if (!chain.traceLog.empty()) {
+        return chain.traceLog;
+    }
+    if (chain.cmds.empty() || gamestate != GS_LEVEL || !players[displayplayer].mo) {
+        return "No trace available.";
+    }
+
+    unsigned int savedTic = getCurrentTic();
+    unsigned int originTic = (chain.baseTic > 0) ? (chain.baseTic - 1) : 0;
+    if (originTic < getTiclistSize() && originTic != savedTic) {
+        seekDemo(static_cast<int>(originTic) - static_cast<int>(savedTic));
+    }
+
+    xSimMapOwner_t mapOwner{};
+    SimPlayerState startState{};
+    if (!x_buildSimMapSnapshot(&mapOwner) || !x_captureSimPlayerState(&startState)) {
+        x_freeSimMapSnapshot(&mapOwner);
+        return "Failed to capture map snapshot.";
+    }
+    x_syncSimMapSectors(&mapOwner);
+
+    int divisor = longtics ? 1 : 256;
+    SimPlayerState traceSt = startState;
+    int totalSlides = 0;
+    std::ostringstream ticLines;
+
+    for (size_t i = 0; i < chain.cmds.size(); ++i) {
+        SimTicCmd c{};
+        c.forwardmove = chain.cmds[i].forwardmove;
+        c.sidemove    = chain.cmds[i].sidemove;
+        c.angleturn   = chain.cmds[i].angleturn;
+        c.buttons     = chain.cmds[i].buttons;
+
+        int32_t px = traceSt.x, py = traceSt.y;
+        Sim_StepTic(&mapOwner.snap, &traceSt, c);
+        totalSlides += traceSt.slide_count;
+
+        double ticSpd  = std::hypot(traceSt.momx / 65536.0, traceSt.momy / 65536.0);
+        double ticDist = std::hypot((traceSt.x - px) / 65536.0, (traceSt.y - py) / 65536.0);
+
+        ticLines << "    Tic " << (chain.baseTic + i) << ": ";
+        if (c.forwardmove > 0) ticLines << "MF" << +c.forwardmove << " ";
+        else if (c.forwardmove < 0) ticLines << "MB" << -c.forwardmove << " ";
+        if (c.sidemove > 0) ticLines << "SR" << +c.sidemove << " ";
+        else if (c.sidemove < 0) ticLines << "SL" << -c.sidemove << " ";
+        if (c.angleturn > 0) ticLines << "TL" << (c.angleturn / divisor) << " ";
+        else if (c.angleturn < 0) ticLines << "TR" << -(c.angleturn / divisor) << " ";
+        if (!c.forwardmove && !c.sidemove && !c.angleturn) ticLines << "WT";
+        ticLines << "  [spd=" << ticSpd << ", dist=" << ticDist
+                 << ", pos=(" << (traceSt.x / 65536.0) << ", " << (traceSt.y / 65536.0) << ")"
+                 << ", slide=" << (int)traceSt.slide_count << "]\n";
+    }
+
+    x_freeSimMapSnapshot(&mapOwner);
+
+    if (savedTic < getTiclistSize() && getCurrentTic() != savedTic) {
+        seekDemo(static_cast<int>(savedTic) - static_cast<int>(getCurrentTic()));
+    }
+
+    std::ostringstream out;
+    if (!chain.statusBanner.empty()) {
+        out << chain.statusBanner << "\n";
+    }
+    out << "Chain (Attempt #" << chain.attemptIndex << ", Beam #" << chain.beamRank
+        << ", " << chain.cmds.size() << " tics"
+        << (chain.hasZeroFrac ? ", .000000 LOCKED" : "") << ")\n"
+        << "  Eval: " << chain.elapsedMs << " ms (" << chain.statesEval << " states) | Score: " << chain.score << "\n"
+        << "  Speed: " << chain.startSpeed << " -> " << chain.endSpeed << " u/t | Net dist: " << chain.netDist << " u | Slides: " << totalSlides << "\n"
+        << "  End pos: (" << chain.endX << ", " << chain.endY << ")\n"
+        << "  Inputs (starting at tic " << chain.baseTic << "):\n"
+        << ticLines.str();
+    chain.traceLog = out.str();
+    return chain.traceLog;
+}
+
+std::string xdre::runWallrunSearchMulti(const WallrunSearchParams& params, std::vector<WallrunChainCandidate>& outChains) {
+    if (gamestate != GS_LEVEL || !players[displayplayer].mo) {
+        return "Level not active.";
+    }
+
+    unsigned int baseInsertTic = getCurrentTic() + 1;
+    if (!outChains.empty() && outChains[0].baseTic != baseInsertTic) {
+        outChains.clear();
+    }
+
+    int horizonTics = std::max(1, std::min(SIM_MAX_HORIZON_TICS, params.horizonTics));
+    int attempts    = std::max(1, std::min(16, params.attemptCount));
+    int beamWidth   = std::max(64, std::min(16384, params.beamWidth));
+
+    xSimMapOwner_t mapOwner{};
+    SimPlayerState startState{};
+    if (!x_buildSimMapSnapshot(&mapOwner) || !x_captureSimPlayerState(&startState)) {
+        x_freeSimMapSnapshot(&mapOwner);
+        return "Failed to capture map snapshot / player state.";
+    }
+    x_syncSimMapSectors(&mapOwner);
+    ensurePriorLoaded();
+
+    SimSearchConfig cfg{};
+    cfg.use_target          = params.useTarget ? 1 : 0;
+    cfg.target_x            = static_cast<int32_t>(std::llround(params.targetX * 65536.0));
+    cfg.target_y            = static_cast<int32_t>(std::llround(params.targetY * 65536.0));
+    cfg.horizon_tics        = horizonTics;
+    cfg.beam_width          = beamWidth;
+    cfg.setup_no_slide_tics = std::max(0, std::min(horizonTics - 1, params.setupNoSlideTics));
+    cfg.no_backpedal        = params.noBackpedal ? 1 : 0;
+    cfg.stroller_mode       = (s_movementLimit == 2) ? 1 : 0;
+    cfg.max_run             = (s_movementLimit == 0) ? 127 : (s_movementLimit == 2 ? 25 : 50);
+    cfg.max_strafe          = (s_movementLimit == 0) ? 127 : (s_movementLimit == 2 ? 0  : 50);
+    cfg.min_turn            = params.minTurn;
+    cfg.max_turn            = params.maxTurn;
+    cfg.weight_progress     = params.weightProgress;
+    cfg.weight_speed        = params.weightSpeed;
+    cfg.weight_wall_bonus   = params.weightWallBonus;
+    cfg.weight_prior        = params.weightPrior;
+    cfg.snap_zero_frac      = 0;
+    cfg.zero_frac_axis      = params.zeroFracAxis;
+    cfg.num_threads         = params.numThreads;
+	cfg.subpixel_shift      = (params.subpixelPrecision == 0) ? 12 : 10;
+    cfg.prior               = &s_telemetryPrior;
+
+    std::vector<SimBeamBranch> branchBuf(static_cast<std::size_t>(beamWidth));
+    std::ostringstream attemptDiag;
+    attemptDiag << "=== Attempt Diagnostics (start tic " << baseInsertTic
+                << ", beam=" << beamWidth << ", horizon=" << horizonTics << ") ===\n";
+
+    for (int a = 0; a < attempts; ++a) {
+        auto t0 = std::chrono::high_resolution_clock::now();
+        SimSearchResult res{};
+        res.out_branches = branchBuf.data();
+        res.max_branches = beamWidth;
+        Sim_WavefrontSearch(&mapOwner.snap, &startState, &cfg, &res);
+        auto t1 = std::chrono::high_resolution_clock::now();
+        double elapsedMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
+
+        int attMaxSlides     = 0;
+        double attMaxSpeed   = 0.0;
+        long long attTopSc   = LLONG_MIN;
+        int attZeroFracHits  = 0;
+        int attBestRank      = -1;
+
+        for (int b = 0; b < res.num_branches; ++b) {
+            const SimBeamBranch& br = res.out_branches[b];
+            if (br.num_tics <= 0) continue;
+
+            WallrunChainCandidate cand{};
+            cand.attemptIndex = a + 1;
+            cand.beamRank     = b + 1;
+            cand.score        = br.score;
+            cand.elapsedMs    = elapsedMs;
+            cand.statesEval   = res.states_evaluated;
+            cand.cmds.reserve(static_cast<std::size_t>(br.num_tics));
+            for (int i = 0; i < br.num_tics; ++i) {
+                TicData td{};
+                td.forwardmove = br.cmds[i].forwardmove;
+                td.sidemove    = br.cmds[i].sidemove;
+                td.angleturn   = br.cmds[i].angleturn;
+                td.buttons     = br.cmds[i].buttons;
+                cand.cmds.push_back(td);
+            }
+
+            computeWallrunChainMetrics(&mapOwner.snap, startState, baseInsertTic, cand);
+
+            if (cand.totalSlides > attMaxSlides ||
+                (cand.totalSlides == attMaxSlides && cand.endSpeed > attMaxSpeed)) {
+                attMaxSlides = cand.totalSlides;
+                attMaxSpeed  = cand.endSpeed;
+                attBestRank  = b + 1;
+            }
+            if (cand.score > attTopSc) attTopSc = cand.score;
+            if (cand.hasZeroFrac) attZeroFracHits++;
+
+            outChains.push_back(std::move(cand));
+        }
+
+        attemptDiag << "  Att #" << (a + 1)
+                    << ": " << elapsedMs << " ms"
+                    << " | cands=" << res.candidates_generated
+                    << " | evals=" << res.states_evaluated
+                    << " | branches=" << res.num_branches
+                    << " | maxSlides=" << attMaxSlides << " (beam #" << attBestRank << ", spd=" << attMaxSpeed << ")"
+                    << " | .000000=" << attZeroFracHits
+                    << " | topScore=" << (res.num_branches > 0 ? attTopSc : 0LL) << "\n";
+    }
+
+    x_freeSimMapSnapshot(&mapOwner);
+
+    /* deduplicate identical command sequences while keeping highest-scoring entry */
+    std::sort(outChains.begin(), outChains.end(), [](const WallrunChainCandidate& a, const WallrunChainCandidate& b) {
+        return a.score > b.score;
+    });
+
+    std::vector<WallrunChainCandidate> uniqueChains;
+    uniqueChains.reserve(outChains.size());
+    for (auto& cand : outChains) {
+        bool dup = false;
+        for (const auto& u : uniqueChains) {
+            if (u.cmds.size() == cand.cmds.size()) {
+                bool same = true;
+                for (std::size_t i = 0; i < u.cmds.size(); ++i) {
+                    if (u.cmds[i].forwardmove != cand.cmds[i].forwardmove ||
+                        u.cmds[i].sidemove    != cand.cmds[i].sidemove ||
+                        u.cmds[i].angleturn   != cand.cmds[i].angleturn) {
+                        same = false;
+                        break;
+                    }
+                }
+                if (same) { dup = true; break; }
+            }
+        }
+        if (!dup) {
+            uniqueChains.push_back(std::move(cand));
+        }
+    }
+    outChains = std::move(uniqueChains);
+
+    attemptDiag << "  -> Unique chains pooled: " << outChains.size() << "\n\n";
+
+    if (outChains.empty()) {
+        return attemptDiag.str() + "No valid chains found.";
+    }
+
+    if (params.applyToDemo) {
+        applyWallrunChainToDemo(outChains[0]);
+    }
+
+    return attemptDiag.str() + getWallrunChainTrace(outChains[0]);
+}
+
+std::string xdre::polishWallrunChainZeroFrac(const WallrunSearchParams& params, WallrunChainCandidate& ioChain) {
+    if (ioChain.cmds.size() < 2) {
+        return "Chain must have at least 2 tics for .000000";
+    }
+    if (gamestate != GS_LEVEL || !players[displayplayer].mo) {
+        return "Level not active.";
+    }
+
+    unsigned int savedTic = getCurrentTic();
+    unsigned int originTic = (ioChain.baseTic > 0) ? (ioChain.baseTic - 1) : 0;
+    if (originTic < getTiclistSize() && originTic != savedTic) {
+        seekDemo(static_cast<int>(originTic) - static_cast<int>(savedTic));
+    }
+
+    xSimMapOwner_t mapOwner{};
+    SimPlayerState startState{};
+    if (!x_buildSimMapSnapshot(&mapOwner) || !x_captureSimPlayerState(&startState)) {
+        x_freeSimMapSnapshot(&mapOwner);
+        return "Failed to capture map snapshot/player state at chain origin.";
+    }
+    x_syncSimMapSectors(&mapOwner);
+
+    SimSearchConfig cfg{};
+    cfg.no_backpedal  = params.noBackpedal ? 1 : 0;
+    cfg.stroller_mode = (s_movementLimit == 2) ? 1 : 0;
+    cfg.max_run       = (s_movementLimit == 0) ? 127 : (s_movementLimit == 2 ? 25 : 50);
+    cfg.max_strafe    = (s_movementLimit == 0) ? 127 : (s_movementLimit == 2 ? 0  : 50);
+    cfg.min_turn       = params.minTurn;
+    cfg.max_turn       = params.maxTurn;
+    cfg.zero_frac_axis = params.zeroFracAxis;
+    cfg.num_threads    = params.numThreads;
+
+    int32_t numTics = static_cast<int32_t>(std::min<std::size_t>(SIM_MAX_HORIZON_TICS, ioChain.cmds.size()));
+    SimTicCmd simCmds[SIM_MAX_HORIZON_TICS]{};
+    for (int32_t i = 0; i < numTics; ++i) {
+        simCmds[i].forwardmove = ioChain.cmds[i].forwardmove;
+        simCmds[i].sidemove    = ioChain.cmds[i].sidemove;
+        simCmds[i].angleturn   = ioChain.cmds[i].angleturn;
+        simCmds[i].buttons     = ioChain.cmds[i].buttons;
+    }
+
+    auto t0 = std::chrono::high_resolution_clock::now();
+    SimPlayerState polishedEnd{};
+    uint64_t evals = 0;
+    int32_t passHit = Sim_PolishZeroFracLock(&mapOwner.snap, &startState, &cfg, simCmds, numTics, &polishedEnd, &evals);
+    auto t1 = std::chrono::high_resolution_clock::now();
+    double elapsedMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
+
+    if (passHit > 0) {
+        for (int32_t i = 0; i < numTics; ++i) {
+            ioChain.cmds[i].forwardmove = simCmds[i].forwardmove;
+            ioChain.cmds[i].sidemove    = simCmds[i].sidemove;
+            ioChain.cmds[i].angleturn   = simCmds[i].angleturn;
+            ioChain.cmds[i].buttons     = simCmds[i].buttons;
+        }
+        ioChain.elapsedMs    = elapsedMs;
+        ioChain.statesEval   = evals;
+        ioChain.statusBanner = std::string("[.000000 successful, best from pool won by ")
+            + (passHit == 1 ? "2-tic rad 5" : "3-tic rad 3") + "]";
+        computeWallrunChainMetrics(&mapOwner.snap, startState, ioChain.baseTic, ioChain);
+    } else {
+        ioChain.statusBanner = "[No .000000 found in pool, original chain kept]";
+        ioChain.traceLog.clear();
+    }
+
+    x_freeSimMapSnapshot(&mapOwner);
+
+    if (savedTic < getTiclistSize() && getCurrentTic() != savedTic) {
+        seekDemo(static_cast<int>(savedTic) - static_cast<int>(getCurrentTic()));
+    }
+
+    return getWallrunChainTrace(ioChain);
+}
+
+bool xdre::applyWallrunChainToDemo(const WallrunChainCandidate& chain) {
+    if (chain.cmds.empty()) return false;
+
+    auto& curTics = tics[displayplayer];
+    std::size_t startIdx = static_cast<std::size_t>(chain.baseTic);
+    if (startIdx > curTics.size()) {
+        startIdx = curTics.size();
+    }
+
+    std::size_t endIdx = startIdx + chain.cmds.size();
+    if (endIdx > curTics.size()) {
+        std::ptrdiff_t curOffset = std::distance(curTics.begin(), nextTic[displayplayer]);
+        curTics.resize(endIdx, ticcmd_t{});
+        nextTic[displayplayer] = curTics.begin() + std::min<std::ptrdiff_t>(curOffset, static_cast<std::ptrdiff_t>(curTics.size()));
+    }
+
+    for (std::size_t i = 0; i < chain.cmds.size(); ++i) {
+        const auto& td = chain.cmds[i];
+        ticcmd_t& dst = curTics[startIdx + i];
+        dst.forwardmove = clampRunValue(td.forwardmove);
+        dst.sidemove    = clampStrafeValue(td.sidemove);
+        dst.angleturn   = td.angleturn;
+        dst.buttons     = td.buttons;
+    }
+
+    padPlayersToLength(curTics.size());
+    invalidateSavepointsAfter(static_cast<int>(startIdx));
+
+    /* re-simulate from startIdx through the end of the applied chain so physics and playback cursor are up to date */
+    int targetTic = static_cast<int>(endIdx - 1);
+    int curTic = static_cast<int>(getCurrentTic());
+    if (curTic >= static_cast<int>(startIdx)) {
+        goBack(curTic - static_cast<int>(startIdx) + 1);
+    }
+    int newCur = static_cast<int>(getCurrentTic());
+    if (targetTic != newCur) {
+        seekDemo(targetTic - newCur);
+    } else {
+        display();
+    }
+    return true;
+}
+
+std::string xdre::runWallrunSearch(const WallrunSearchParams& params) {
+    std::vector<WallrunChainCandidate> chains;
+    return runWallrunSearchMulti(params, chains);
+}
+
+std::string xdre::testWallrunSearch(int horizonTics, bool applyToDemo) {
+    WallrunSearchParams p{};
+    p.horizonTics = horizonTics;
+    p.applyToDemo = applyToDemo;
+    return runWallrunSearch(p);
+}
+
+xdre::FastMoveResult xdre::runFastMovementBruteForce(
+    const std::vector<FastMoveTicSpec>& rawTics,
+    const FastMoveParams& params
+) {
+    FastMoveResult res{};
+    if (gamestate != GS_LEVEL || !players[displayplayer].mo) {
+        res.summary = "Level not active.";
+        return res;
+    }
+    if (rawTics.empty() || rawTics.size() > 32) {
+        res.summary = "Configure between 1 and 32 tics.";
+        return res;
+    }
+
+    std::vector<FastMoveTicSpec> ticsAsc = rawTics;
+    std::sort(ticsAsc.begin(), ticsAsc.end(), [](const FastMoveTicSpec& a, const FastMoveTicSpec& b) {
+        return a.ticNumber < b.ticNumber;
+    });
+
+    int baseTic = ticsAsc.front().ticNumber;
+    int evalTic = std::max(ticsAsc.back().ticNumber, params.targetTic);
+    if (evalTic < baseTic) evalTic = baseTic;
+    int depth = (evalTic - baseTic) + 1;
+    if (depth > 512) depth = 512;
+
+    int maxListIndex = static_cast<int>(getTiclistSize()) - 1;
+    if (baseTic < 0 || baseTic > maxListIndex) {
+        res.summary = "Start tic out of demo bounds.";
+        return res;
+    }
+
+    unsigned int savedTic = getCurrentTic();
+    if (baseTic == 0) {
+        x_clearMapSavepoints();
+        x_clearUserSavepoint();
+        rewindDemoToStart();
+    } else {
+        unsigned int originTic = static_cast<unsigned int>(baseTic - 1);
+        if (originTic < getTiclistSize() && originTic != savedTic) {
+            seekDemo(static_cast<int>(originTic) - static_cast<int>(savedTic));
+        }
+    }
+
+    xSimMapOwner_t mapOwner{};
+    SimPlayerState startSt{};
+    if (!x_buildSimMapSnapshot(&mapOwner) || !x_captureSimPlayerState(&startSt)) {
+        x_freeSimMapSnapshot(&mapOwner);
+        if (baseTic == 0) {
+            rewindDemoToStart();
+            if (savedTic + 1 > 0) goForward(static_cast<int>(savedTic + 1));
+        } else if (savedTic < getTiclistSize() && getCurrentTic() != savedTic) {
+            seekDemo(static_cast<int>(savedTic) - static_cast<int>(getCurrentTic()));
+        }
+        res.summary = "Failed to build map snapshot/capture player state.";
+        return res;
+    }
+    x_syncSimMapSectors(&mapOwner);
+
+    int opts[28] = { 0 };
+    getOptions(opts);
+    bool isLongtics = (opts[27] != 0);
+
+    SimTicCmd baseCmds[512]{};
+    for (int f = 0; f < depth; ++f) {
+        int ticIdx = baseTic + f;
+        baseCmds[f].forwardmove = static_cast<int8_t>(getTicRun(ticIdx));
+        baseCmds[f].sidemove    = static_cast<int8_t>(getTicStrafe(ticIdx));
+        int rawTurn = getTicTurn(ticIdx);
+        baseCmds[f].angleturn   = isLongtics ? static_cast<int16_t>(rawTurn) : static_cast<int16_t>(rawTurn << 8);
+        auto rng = getTicDataRange(ticIdx, ticIdx);
+        baseCmds[f].buttons     = rng.empty() ? 0 : rng[0].buttons;
+    }
+
+    auto MapChk = [](const FastMoveCheck& src) -> SimFastMoveCheck {
+        SimFastMoveCheck dst{};
+        dst.active = src.active ? 1 : 0;
+        dst.op     = src.op;
+        dst.val    = src.val;
+        return dst;
+    };
+
+    SimFastMoveConfig cfg{};
+    cfg.depth       = depth;
+    cfg.is_longtics = isLongtics ? 1 : 0;
+    cfg.angle_type  = params.angleType;
+    cfg.num_threads = params.numThreads;
+    cfg.num_axes    = static_cast<int32_t>(ticsAsc.size());
+    for (std::size_t i = 0; i < ticsAsc.size(); ++i) {
+        cfg.axes[i].frame_offset = ticsAsc[i].ticNumber - baseTic;
+        cfg.axes[i].run_start    = static_cast<int8_t>(ticsAsc[i].runStart);
+        cfg.axes[i].run_end      = static_cast<int8_t>(ticsAsc[i].runEnd);
+        cfg.axes[i].strafe_start = static_cast<int8_t>(ticsAsc[i].strafeStart);
+        cfg.axes[i].strafe_end   = static_cast<int8_t>(ticsAsc[i].strafeEnd);
+        cfg.axes[i].turn_start   = static_cast<int16_t>(ticsAsc[i].turnStart);
+        cfg.axes[i].turn_end     = static_cast<int16_t>(ticsAsc[i].turnEnd);
+        cfg.axes[i].buttons      = ticsAsc[i].buttons;
+    }
+    cfg.speed = MapChk(params.speed);
+    cfg.x_pos = MapChk(params.xPos);
+    cfg.y_pos = MapChk(params.yPos);
+    cfg.z_pos = MapChk(params.zPos);
+    cfg.x_mom = MapChk(params.xMom);
+    cfg.y_mom = MapChk(params.yMom);
+    cfg.angle = MapChk(params.angle);
+
+    auto t0 = std::chrono::high_resolution_clock::now();
+    SimFastMoveResult cRes{};
+    Sim_FastMoveBruteForce(&mapOwner.snap, &startSt, baseCmds, &cfg, &cRes);
+    auto t1 = std::chrono::high_resolution_clock::now();
+
+    x_freeSimMapSnapshot(&mapOwner);
+
+    if (baseTic == 0) {
+        rewindDemoToStart();
+        if (savedTic + 1 > 0) {
+            goForward(static_cast<int>(savedTic + 1));
+        }
+    } else if (savedTic < getTiclistSize() && getCurrentTic() != savedTic) {
+        seekDemo(static_cast<int>(savedTic) - static_cast<int>(getCurrentTic()));
+    }
+
+    res.elapsedMs       = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    res.evaluatedCombos = cRes.evaluated_combos;
+    res.baseTic         = baseTic;
+    res.found           = (cRes.found != 0);
+    res.bestMetric      = cRes.best_metric;
+
+    std::ostringstream oss;
+    if (res.found) {
+        oss << "Fast Movement Brute-force complete in " << res.elapsedMs << " ms (" << res.evaluatedCombos << " combos).\n"
+            << "Best value: " << res.bestMetric << "\n"
+            << "Winning inputs starting at tic " << baseTic << ":\n";
+        res.winCmds.reserve(static_cast<std::size_t>(depth));
+        for (int f = 0; f < depth; ++f) {
+            FastMoveWinCmd wc{};
+            wc.frame       = f;
+            wc.forwardmove = cRes.best_cmds[f].forwardmove;
+            wc.sidemove    = cRes.best_cmds[f].sidemove;
+            wc.angleturn   = cRes.best_cmds[f].angleturn;
+            wc.buttons     = cRes.best_cmds[f].buttons;
+            res.winCmds.push_back(wc);
+
+            int turnDisp = isLongtics ? wc.angleturn : ((wc.angleturn + 128) >> 8);
+            oss << "  Tic " << (baseTic + f)
+                << ": F=" << wc.forwardmove
+                << " S=" << wc.sidemove
+                << " T=" << turnDisp
+                << " B=" << wc.buttons << "\n";
+        }
+    } else {
+        oss << "No matching condition found across " << res.evaluatedCombos << " combos (" << res.elapsedMs << " ms).\n";
+    }
+
+    res.summary = oss.str();
+    return res;
 }
 
 /* graveyard of currently defunct functions

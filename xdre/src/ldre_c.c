@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 
 #include "ldre_c.h"
 #include "doomtype.h"
@@ -27,12 +28,33 @@
 #include "d_main.h"
 #include "smooth.h"
 #include "r_fps.h"
+#include "tables.h"
+#include "r_defs.h"
+#include "m_bbox.h"
+#include "p_maputl.h"
 
 #ifndef MAXPLAYERS
 #define MAXPLAYERS 4
 #endif
 
 #define XDRE_SAVEGAMESIZE (16 * 1024 * 1024)
+
+extern int numvertexes;
+extern vertex_t* vertexes;
+extern int numsubsectors;
+extern subsector_t* subsectors;
+extern int numnodes;
+extern node_t* nodes;
+extern int bmapwidth;
+extern int bmapheight;
+extern fixed_t bmaporgx;
+extern fixed_t bmaporgy;
+extern int* blockmap;
+extern int* blockmaplump;
+extern int ldre_last_slide_line;
+extern int ldre_slide_count;
+extern fixed_t ldre_pre_slide_momx;
+extern fixed_t ldre_pre_slide_momy;
 
 extern int xdre_draw_blockmap;
 extern int xdre_draw_thing_health;
@@ -283,8 +305,8 @@ void x_getOptions(int options[]) {
     options[2] = gameepisode;
     options[3] = gamemap;
     options[4] = deathmatch;
-    options[5] = respawnparm || clrespawnparm || dsda_Flag(dsda_arg_respawn) || (skill_info.respawn_time > 0);
-    options[6] = fastparm || clfastparm || dsda_Flag(dsda_arg_fast) || (skill_info.flags & SI_FAST_MONSTERS);
+    options[5] = respawnparm || clrespawnparm || dsda_Flag(dsda_arg_respawn);
+    options[6] = fastparm || clfastparm || dsda_Flag(dsda_arg_fast);
     options[7] = nomonsters || clnomonsters || dsda_Flag(dsda_arg_nomonsters);
     options[8] = consoleplayer;
     options[9] = 0;
@@ -345,9 +367,13 @@ void x_changeOptions(int options[]) {
         lastplayer = 0;
     }
 
+    int active_players = 0;
     for (i = 0; i < 4; i++) {
         playeringameSet(i, plr_active[i]);
+        if (plr_active[i])
+            active_players++;
     }
+    netgame = (active_players > 1 || solo_net) ? true : false;
 
     if (!plr_active[consoleplayer]) {
         displayplayer = consoleplayer = lastplayer;
@@ -846,4 +872,272 @@ int x_getThingIndex(void) {
 
 void x_setThingIndex(int enabled) {
     xdre_draw_thing_index = enabled ? 1 : 0;
+}
+
+void x_resetTelemetryTicCounters(void) {
+    ldre_last_slide_line = -1;
+    ldre_slide_count = 0;
+    ldre_pre_slide_momx = 0;
+    ldre_pre_slide_momy = 0;
+}
+
+void x_getTelemetrySample(xTelemetrySample_t *out) {
+    mobj_t *mo;
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    out->slide_line = -1;
+
+    if (gamestate != GS_LEVEL || !players[displayplayer].mo)
+        return;
+
+    mo = players[displayplayer].mo;
+    out->valid = 1;
+    out->map = gamemap;
+    out->leveltime = leveltime;
+    out->x_fixed = mo->x;
+    out->y_fixed = mo->y;
+    out->z_fixed = mo->z;
+    out->floorz_fixed = mo->floorz;
+    out->prev_x_fixed = mo->PrevX;
+    out->prev_y_fixed = mo->PrevY;
+    out->momx_fixed = mo->momx;
+    out->momy_fixed = mo->momy;
+    out->momz_fixed = mo->momz;
+    out->pre_slide_momx_fixed = ldre_pre_slide_momx;
+    out->pre_slide_momy_fixed = ldre_pre_slide_momy;
+    out->angle_bam = mo->angle;
+    out->is_airborne = (mo->z > mo->floorz) ? 1 : 0;
+    out->slide_count = ldre_slide_count;
+    out->slide_line = ldre_last_slide_line;
+
+    if (ldre_last_slide_line >= 0 && ldre_last_slide_line < numlines && lines) {
+        double dx = lines[ldre_last_slide_line].dx / (double)FRACUNIT;
+        double dy = lines[ldre_last_slide_line].dy / (double)FRACUNIT;
+        double deg = atan2(dy, dx) * (180.0 / 3.14159265358979323846);
+        if (deg < 0.0) deg += 360.0;
+        out->wall_angle_deg = deg;
+    }
+}
+
+int x_buildSimMapSnapshot(xSimMapOwner_t* owner) {
+    int i;
+    int lump_len = 0;
+    int max_off = 0;
+    thinker_t* th;
+    int thing_count = 0;
+
+    if (!owner) return 0;
+    memset(owner, 0, sizeof(*owner));
+
+    if (gamestate != GS_LEVEL || !lines || !sectors || !subsectors || !blockmap || !blockmaplump)
+        return 0;
+
+    /* vertices */
+    if (numvertexes > 0 && vertexes) {
+        owner->v_buf = (SimVertex*)malloc(sizeof(SimVertex) * (size_t)numvertexes);
+        if (!owner->v_buf) goto fail;
+        for (i = 0; i < numvertexes; ++i) {
+            owner->v_buf[i].x = vertexes[i].x;
+            owner->v_buf[i].y = vertexes[i].y;
+        }
+        owner->snap.vertices = owner->v_buf;
+        owner->snap.num_vertices = numvertexes;
+    }
+
+    /* sectors */
+    if (numsectors > 0) {
+        owner->s_buf = (SimSector*)malloc(sizeof(SimSector) * (size_t)numsectors);
+        if (!owner->s_buf) goto fail;
+        for (i = 0; i < numsectors; ++i) {
+            owner->s_buf[i].floorheight   = sectors[i].floorheight;
+            owner->s_buf[i].ceilingheight = sectors[i].ceilingheight;
+            owner->s_buf[i].special       = sectors[i].special;
+        }
+        owner->snap.sectors = owner->s_buf;
+        owner->snap.num_sectors = numsectors;
+    }
+
+    /* linedefs */
+    if (numlines > 0) {
+        owner->l_buf = (SimLine*)malloc(sizeof(SimLine) * (size_t)numlines);
+        if (!owner->l_buf) goto fail;
+        for (i = 0; i < numlines; ++i) {
+            const line_t* ld = &lines[i];
+            SimLine* dst = &owner->l_buf[i];
+            dst->v1_x = ld->v1 ? ld->v1->x : 0;
+            dst->v1_y = ld->v1 ? ld->v1->y : 0;
+            dst->v2_x = ld->v2 ? ld->v2->x : 0;
+            dst->v2_y = ld->v2 ? ld->v2->y : 0;
+            dst->dx   = ld->dx;
+            dst->dy   = ld->dy;
+            dst->bbox[SIM_BOXTOP]    = ld->bbox[BOXTOP];
+            dst->bbox[SIM_BOXBOTTOM] = ld->bbox[BOXBOTTOM];
+            dst->bbox[SIM_BOXLEFT]   = ld->bbox[BOXLEFT];
+            dst->bbox[SIM_BOXRIGHT]  = ld->bbox[BOXRIGHT];
+            dst->flags       = (uint32_t)ld->flags;
+            dst->slopetype   = (int32_t)ld->slopetype;
+            dst->frontsector = ld->frontsector ? (int32_t)(ld->frontsector - sectors) : -1;
+            dst->backsector  = ld->backsector  ? (int32_t)(ld->backsector  - sectors) : -1;
+            dst->special     = ld->special;
+        }
+        owner->snap.lines = owner->l_buf;
+        owner->snap.num_lines = numlines;
+    }
+
+    /* subsectors */
+    if (numsubsectors > 0) {
+        owner->ss_buf = (SimSubsector*)malloc(sizeof(SimSubsector) * (size_t)numsubsectors);
+        if (!owner->ss_buf) goto fail;
+        for (i = 0; i < numsubsectors; ++i) {
+            owner->ss_buf[i].sector = subsectors[i].sector
+                ? (int32_t)(subsectors[i].sector - sectors) : 0;
+        }
+        owner->snap.subsectors = owner->ss_buf;
+        owner->snap.num_subsectors = numsubsectors;
+    }
+
+    /* bsp nodes */
+    if (numnodes > 0 && nodes) {
+        owner->n_buf = (SimNode*)malloc(sizeof(SimNode) * (size_t)numnodes);
+        if (!owner->n_buf) goto fail;
+        for (i = 0; i < numnodes; ++i) {
+            const node_t* nd = &nodes[i];
+            SimNode* dst = &owner->n_buf[i];
+            dst->x  = nd->x;
+            dst->y  = nd->y;
+            dst->dx = nd->dx;
+            dst->dy = nd->dy;
+            memcpy(dst->bbox, nd->bbox, sizeof(dst->bbox));
+            dst->children[0] = (uint32_t)nd->children[0];
+            dst->children[1] = (uint32_t)nd->children[1];
+        }
+        owner->snap.nodes = owner->n_buf;
+        owner->snap.num_nodes = numnodes;
+    }
+
+    /* blockmap */
+    owner->snap.bmaporgx   = bmaporgx;
+    owner->snap.bmaporgy   = bmaporgy;
+    owner->snap.bmapwidth  = bmapwidth;
+    owner->snap.bmapheight = bmapheight;
+
+    if (bmapwidth > 0 && bmapheight > 0) {
+        int total_cells = bmapwidth * bmapheight;
+        owner->bmap_buf = (int32_t*)malloc(sizeof(int32_t) * (size_t)total_cells);
+        if (!owner->bmap_buf) goto fail;
+        for (i = 0; i < total_cells; ++i) {
+            owner->bmap_buf[i] = (int32_t)blockmap[i];
+            if (blockmap[i] > max_off) max_off = blockmap[i];
+        }
+        /* scan past max_off until terminating with -1 to find max length */
+        lump_len = max_off;
+        while (blockmaplump[lump_len] != -1) {
+            ++lump_len;
+        }
+        ++lump_len; /* include final -1 */
+
+        owner->blump_buf = (int32_t*)malloc(sizeof(int32_t) * (size_t)lump_len);
+        if (!owner->blump_buf) goto fail;
+        for (i = 0; i < lump_len; ++i) {
+            owner->blump_buf[i] = (int32_t)blockmaplump[i];
+        }
+        owner->snap.blockmap         = owner->bmap_buf;
+        owner->snap.blockmaplump     = owner->blump_buf;
+        owner->snap.blockmaplump_len = lump_len;
+    }
+
+    /* solid things (MF_SOLID) */
+    for (th = thinkercap.next; th != &thinkercap; th = th->next) {
+        if ((void*)th->function == (void*)P_MobjThinker) {
+            const mobj_t* mo = (const mobj_t*)th;
+            if (!mo->player &&
+                (mo->flags & MF_SOLID) &&
+                !(mo->flags & (MF_NOBLOCKMAP | MF_SPECIAL | MF_NOCLIP))) {
+                ++thing_count;
+            }
+        }
+    }
+
+    if (thing_count > 0) {
+        int idx = 0;
+        owner->th_buf = (SimSolidThing*)malloc(sizeof(SimSolidThing) * (size_t)thing_count);
+        if (!owner->th_buf) goto fail;
+        for (th = thinkercap.next; th != &thinkercap; th = th->next) {
+            if ((void*)th->function == (void*)P_MobjThinker) {
+                const mobj_t* mo = (const mobj_t*)th;
+                if (!mo->player &&
+                    (mo->flags & MF_SOLID) &&
+                    !(mo->flags & (MF_NOBLOCKMAP | MF_SPECIAL | MF_NOCLIP))) {
+                    owner->th_buf[idx].x       = mo->x;
+                    owner->th_buf[idx].y       = mo->y;
+                    owner->th_buf[idx].z       = mo->z;
+                    owner->th_buf[idx].radius  = mo->radius;
+                    owner->th_buf[idx].height  = mo->height;
+                    owner->th_buf[idx].block_x = (mo->x - bmaporgx) >> MAPBLOCKSHIFT;
+                    owner->th_buf[idx].block_y = (mo->y - bmaporgy) >> MAPBLOCKSHIFT;
+                    ++idx;
+                }
+            }
+        }
+        owner->snap.things     = owner->th_buf;
+        owner->snap.num_things = thing_count;
+    }
+
+    /* lookup tables */
+    owner->snap.finesine   = (const int32_t*)finesine;
+    owner->snap.tantoangle = (const uint32_t*)tantoangle;
+
+    return 1;
+
+fail:
+    x_freeSimMapSnapshot(owner);
+    return 0;
+}
+
+void x_freeSimMapSnapshot(xSimMapOwner_t* owner) {
+    if (!owner) return;
+    free(owner->v_buf);
+    free(owner->l_buf);
+    free(owner->s_buf);
+    free(owner->ss_buf);
+    free(owner->n_buf);
+    free(owner->bmap_buf);
+    free(owner->blump_buf);
+    free(owner->th_buf);
+    memset(owner, 0, sizeof(*owner));
+}
+
+int x_captureSimPlayerState(SimPlayerState* out) {
+    const mobj_t* mo;
+    if (!out || gamestate != GS_LEVEL || !players[displayplayer].mo)
+        return 0;
+
+    mo = players[displayplayer].mo;
+    memset(out, 0, sizeof(*out));
+    out->x            = mo->x;
+    out->y            = mo->y;
+    out->z            = mo->z;
+    out->momx         = mo->momx;
+    out->momy         = mo->momy;
+    out->momz         = mo->momz;
+    out->floorz       = mo->floorz;
+    out->ceilingz     = mo->ceilingz;
+    out->dropoffz     = mo->dropoffz;
+    out->angle        = mo->angle;
+    out->radius       = mo->radius;
+    out->height       = mo->height;
+    out->reactiontime = mo->reactiontime;
+    out->onground     = (mo->z <= mo->floorz) ? 1 : 0;
+    out->justattacked = (mo->flags & MF_JUSTATTACKED) ? 1 : 0;
+    return 1;
+}
+
+void x_syncSimMapSectors(xSimMapOwner_t* owner) {
+    int i;
+    if (!owner || !owner->s_buf || !sectors || gamestate != GS_LEVEL)
+        return;
+    for (i = 0; i < owner->snap.num_sectors && i < numsectors; ++i) {
+        owner->s_buf[i].floorheight   = sectors[i].floorheight;
+        owner->s_buf[i].ceilingheight = sectors[i].ceilingheight;
+    }
 }
