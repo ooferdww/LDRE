@@ -77,6 +77,9 @@ typedef struct memblock {
 static const size_t HEADER_SIZE = sizeof(memblock_t);
 
 static memblock_t *blockbytag[ZONE_MAX];
+#ifdef XDRE
+static memblock_t *level_mobj_freelist = NULL;
+#endif
 
 /* Z_Malloc
  * cph - the algorithm here was a very simple first-fit round-robin
@@ -95,6 +98,14 @@ static void *Z_MallocTag(size_t size, int tag)
   if (!size)
     return NULL; // malloc(0) returns NULL
 
+  #ifdef XDRE
+  if (tag == ZONE_LEVEL && size == sizeof(mobj_t) && level_mobj_freelist)
+  {
+    block = level_mobj_freelist;
+    level_mobj_freelist = block->next;
+  }
+  else
+#endif
   if (!(block = malloc(size + HEADER_SIZE)))
   {
     I_Error ("Z_Malloc: Failure trying to allocate %lu bytes", (unsigned long) size);
@@ -140,6 +151,15 @@ void Z_Free(void *p)
   block->prev->next = block->next;
   block->next->prev = block->prev;
 
+#ifdef XDRE
+  if (block->tag == ZONE_LEVEL && block->size == sizeof(mobj_t))
+  {
+    block->next = level_mobj_freelist;
+    level_mobj_freelist = block;
+    return;
+  }
+#endif
+
   free(block);
 }
 
@@ -162,6 +182,17 @@ static void Z_FreeTag(int tag)
       break;
     block = next;               // Advance to next block
   }
+#ifdef XDRE
+  if (tag == ZONE_LEVEL)
+  {
+    while (level_mobj_freelist)
+    {
+      memblock_t *next = level_mobj_freelist->next;
+      free(level_mobj_freelist);
+      level_mobj_freelist = next;
+    }
+  }
+#endif
 }
 
 static void *Z_ReallocTag(void *ptr, size_t n, int tag)

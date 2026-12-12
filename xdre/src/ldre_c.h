@@ -41,8 +41,22 @@ void x_clearUserSavepoint(void);
 void x_clearAllSavepoints(void);
 void x_invalidateSavepointsFrom(int tic);
 int x_getSavepointTic(int dest);
+int x_getCoarseSavepointTic(int dest);
 int x_setSavepoint(int isUserSave);
 int x_loadSavepoint(int dest);
+void x_setLocalSavepointSlots(int slots);
+int x_getLocalSavepointSlots(void);
+void x_setIterAnchorInterval(int tics);
+int x_getIterAnchorInterval(void);
+void x_setSavepointsPaused(int paused);
+int x_getSavepointsPaused(void);
+int x_getMaxExportableSavepointTic(void);
+int x_exportSavepoints(const char* filepath, uint64_t hashLo, uint64_t hashHi, int maxTic);
+int x_importSavepoints(const char* filepath,
+                       int (*verifyHashFn)(int maxTic, uint64_t fileHashLo, uint64_t fileHashHi),
+                       char* errBuf, size_t errBufSize);
+void x_setSavepointSessionHash(uint64_t hash64);
+
 void x_shutdown(void);
 void x_initLongticsDefault(void);
 int x_getLevelStartTic(void);
@@ -77,6 +91,7 @@ typedef struct {
 } xTelemetrySample_t;
 
 void x_resetTelemetryTicCounters(void);
+void x_syncPrevPlayerPos(void);
 void x_getTelemetrySample(xTelemetrySample_t *out);
 
 typedef struct {

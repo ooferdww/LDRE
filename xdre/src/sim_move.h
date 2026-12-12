@@ -42,6 +42,14 @@ extern "C" {
 #define SIM_ML_BLOCKING      0x0001u
 #define SIM_ML_TWOSIDED      0x0004u
 
+/* complevel physics compatibility flags (0 = vanilla cl2/3/4) */
+#define SIM_COMPAT_NONE            0u
+#define SIM_COMPAT_SLIDE_ANGLE_FIX (1u << 0) /* !demo_compatibility (cl9, cl11): moveangle += 10 */
+#define SIM_COMPAT_NEG_HALFSTEP    (1u << 1) /* !comp[comp_moveblock] (cl11): split xmove/ymove < -MAXMOVE/2 */
+#define SIM_COMPAT_UNSTUCK         (1u << 2) /* mbf_features (cl11): tmunstuck escape in CheckLine/TryMove */
+#define SIM_COMPAT_VAR_FRICTION    (1u << 3) /* variable_friction && !compatibility (cl9, cl11): ice/sludge sectors */
+#define SIM_COMPAT_SKIP_BLSTART    (1u << 4) /* !demo_compatibility && !mbf21 (cl9, cl11): skip leading 0 in blocklist */
+
 enum {
     SIM_ST_HORIZONTAL = 0,
     SIM_ST_VERTICAL   = 1,
@@ -66,7 +74,10 @@ typedef struct {
 typedef struct {
     int32_t floorheight;
     int32_t ceilingheight;
+    int32_t friction;    /* ORIG_FRICTION (0xe800) unless SECF_FRICTION */
+    int32_t movefactor;  /* ORIG_FRICTION_FACTOR (2048) unless SECF_FRICTION */
     int16_t special;
+    uint16_t has_friction; /* 1 if SECF_FRICTION is active */
 } SimSector;
 
 typedef struct {
@@ -132,6 +143,9 @@ typedef struct {
     /* doom trigonometric tables (pointers to finesine[10240] and tantoangle[2049]) */
     const int32_t*       finesine;      /* finecosine is finesine + 2048 */
     const uint32_t*      tantoangle;
+
+    /* complevel physics flags (SIM_COMPAT_*) */
+    uint32_t             compat_flags;
 } SimMapSnapshot;
 
 /* 64 byte player physics state */
@@ -192,6 +206,8 @@ typedef struct {
     int32_t tmfloorz;
     int32_t tmceilingz;
     int32_t tmdropoffz;
+    int32_t ceilingline;
+    int32_t floorline;
 
     int32_t open_top;
     int32_t open_bottom;
@@ -231,10 +247,10 @@ static inline int32_t Sim_AproxDistance(int32_t dx, int32_t dy) {
 }
 
 static inline int Sim_SlopeDiv(uint32_t num, uint32_t den) {
-    uint32_t ans;
+    uint64_t ans;
     if (den < 512u)
         return SIM_SLOPERANGE;
-    ans = (num << 3) / (den >> 8);
+    ans = ((uint64_t)num << 3) / (uint64_t)(den >> 8);
     return ans <= SIM_SLOPERANGE ? (int)ans : SIM_SLOPERANGE;
 }
 
@@ -420,6 +436,19 @@ static inline int Sim_LineAlreadyChecked(SimStepCtx* ctx, int32_t line_idx) {
     return 0;
 }
 
+static inline int Sim_Untouched(const SimPlayerState* st, const SimLine* ld) {
+    int32_t box[4];
+    box[SIM_BOXRIGHT]  = st->x + st->radius;
+    box[SIM_BOXLEFT]   = st->x - st->radius;
+    box[SIM_BOXTOP]    = st->y + st->radius;
+    box[SIM_BOXBOTTOM] = st->y - st->radius;
+    return box[SIM_BOXRIGHT]  <= ld->bbox[SIM_BOXLEFT]   ||
+           box[SIM_BOXLEFT]   >= ld->bbox[SIM_BOXRIGHT]  ||
+           box[SIM_BOXTOP]    <= ld->bbox[SIM_BOXBOTTOM] ||
+           box[SIM_BOXBOTTOM] >= ld->bbox[SIM_BOXTOP]    ||
+           Sim_BoxOnLineSide(box, ld) != -1;
+}
+
 static inline int Sim_CheckLine(SimStepCtx* ctx, int32_t line_idx) {
     const SimLine* ld = &ctx->map->lines[line_idx];
 
@@ -435,20 +464,32 @@ static inline int Sim_CheckLine(SimStepCtx* ctx, int32_t line_idx) {
     }
 
     if (ld->backsector < 0) {
+        if (ctx->map->compat_flags & SIM_COMPAT_UNSTUCK) {
+            return !Sim_Untouched(ctx->st, ld) &&
+                   Sim_FixedMul(ctx->tmx - ctx->st->x, ld->dy) >
+                   Sim_FixedMul(ctx->tmy - ctx->st->y, ld->dx);
+        }
         return 0;
     }
 
     if (ld->flags & SIM_ML_BLOCKING) {
+        if (ctx->map->compat_flags & SIM_COMPAT_UNSTUCK) {
+            return !Sim_Untouched(ctx->st, ld);
+        }
         return 0;
     }
 
     Sim_LineOpening(ctx, ld);
 
-    if (ctx->open_top < ctx->tmceilingz)
+    if (ctx->open_top < ctx->tmceilingz) {
         ctx->tmceilingz = ctx->open_top;
+        ctx->ceilingline = line_idx;
+    }
 
-    if (ctx->open_bottom > ctx->tmfloorz)
+    if (ctx->open_bottom > ctx->tmfloorz) {
         ctx->tmfloorz = ctx->open_bottom;
+        ctx->floorline = line_idx;
+    }
 
     if (ctx->open_lowfloor < ctx->tmdropoffz)
         ctx->tmdropoffz = ctx->open_lowfloor;
@@ -472,8 +513,10 @@ static inline int Sim_CheckPosition(SimStepCtx* ctx, int32_t x, int32_t y) {
     int32_t sec_idx = map->subsectors[ss_idx].sector;
     const SimSector* newsec = &map->sectors[sec_idx];
 
-    ctx->tmfloorz   = ctx->tmdropoffz = newsec->floorheight;
-    ctx->tmceilingz = newsec->ceilingheight;
+    ctx->tmfloorz    = ctx->tmdropoffz = newsec->floorheight;
+    ctx->tmceilingz  = newsec->ceilingheight;
+    ctx->ceilingline = -1;
+    ctx->floorline   = -1;
     ctx->num_checked_lines = 0;
 
     int32_t xl, xh, yl, yh;
@@ -505,6 +548,8 @@ static inline int Sim_CheckPosition(SimStepCtx* ctx, int32_t x, int32_t y) {
         for (int32_t by = yl; by <= yh; ++by) {
             if (by < 0 || by >= map->bmapheight) continue;
             int32_t offset = map->blockmap[by * map->bmapwidth + bx];
+            if (map->compat_flags & SIM_COMPAT_SKIP_BLSTART)
+                offset++;
             for (int32_t p = offset; p < map->blockmaplump_len; ++p) {
                 int32_t line_idx = map->blockmaplump[p];
                 if (line_idx == -1) break;
@@ -524,14 +569,22 @@ static inline int Sim_TryMove(SimStepCtx* ctx, int32_t x, int32_t y) {
     if (!Sim_CheckPosition(ctx, x, y))
         return 0;
 
-    if (ctx->tmceilingz - ctx->tmfloorz < st->height)
+    if (ctx->tmceilingz - ctx->tmfloorz < st->height ||
+        ctx->tmceilingz - st->z < st->height) {
+        if (ctx->map->compat_flags & SIM_COMPAT_UNSTUCK) {
+            return !(ctx->ceilingline >= 0 && Sim_Untouched(st, &ctx->map->lines[ctx->ceilingline])) &&
+                   !(ctx->floorline   >= 0 && Sim_Untouched(st, &ctx->map->lines[ctx->floorline]));
+        }
         return 0;
+    }
 
-    if (ctx->tmceilingz - st->z < st->height)
+    if (ctx->tmfloorz - st->z > 24 * SIM_FRACUNIT) {
+        if (ctx->map->compat_flags & SIM_COMPAT_UNSTUCK) {
+            return !(ctx->ceilingline >= 0 && Sim_Untouched(st, &ctx->map->lines[ctx->ceilingline])) &&
+                   !(ctx->floorline   >= 0 && Sim_Untouched(st, &ctx->map->lines[ctx->floorline]));
+        }
         return 0;
-
-    if (ctx->tmfloorz - st->z > 24 * SIM_FRACUNIT)
-        return 0;
+    }
 
     st->floorz   = ctx->tmfloorz;
     st->ceilingz = ctx->tmceilingz;
@@ -541,18 +594,38 @@ static inline int Sim_TryMove(SimStepCtx* ctx, int32_t x, int32_t y) {
     return 1;
 }
 
+static inline int32_t Sim_GetSectorFriction(const SimMapSnapshot* map, const SimPlayerState* st, int32_t* out_movefactor);
+
 static inline void Sim_HitSlideLine(SimStepCtx* ctx, int32_t line_idx) {
     const SimMapSnapshot* map = ctx->map;
     const SimPlayerState* st  = ctx->st;
     const SimLine* ld         = &map->lines[line_idx];
     const int32_t* finecosine = map->finesine + (SIM_FINEANGLES / 4);
 
+    int icyfloor = 0;
+    if ((map->compat_flags & SIM_COMPAT_VAR_FRICTION) &&
+        Sim_AproxDistance(ctx->tmxmove, ctx->tmymove) > 4 * SIM_FRACUNIT &&
+        st->z <= st->floorz &&
+        Sim_GetSectorFriction(map, st, NULL) > SIM_ORIG_FRICTION) {
+        icyfloor = 1;
+    }
+
     if (ld->slopetype == SIM_ST_HORIZONTAL) {
-        ctx->tmymove = 0;
+        if (icyfloor && (Sim_Abs(ctx->tmymove) > Sim_Abs(ctx->tmxmove))) {
+            ctx->tmxmove /= 2;
+            ctx->tmymove = -ctx->tmymove / 2;
+        } else {
+            ctx->tmymove = 0;
+        }
         return;
     }
     if (ld->slopetype == SIM_ST_VERTICAL) {
-        ctx->tmxmove = 0;
+        if (icyfloor && (Sim_Abs(ctx->tmxmove) > Sim_Abs(ctx->tmymove))) {
+            ctx->tmxmove = -ctx->tmxmove / 2;
+            ctx->tmymove /= 2;
+        } else {
+            ctx->tmxmove = 0;
+        }
         return;
     }
 
@@ -562,18 +635,29 @@ static inline void Sim_HitSlideLine(SimStepCtx* ctx, int32_t line_idx) {
         lineangle += SIM_ANG180;
 
     uint32_t moveangle = Sim_PointToAngle2(map, 0, 0, ctx->tmxmove, ctx->tmymove);
+    if (map->compat_flags & SIM_COMPAT_SLIDE_ANGLE_FIX) {
+        moveangle += 10u;
+    }
     uint32_t deltaangle = moveangle - lineangle;
     int32_t movelen = Sim_AproxDistance(ctx->tmxmove, ctx->tmymove);
 
-    if (deltaangle > SIM_ANG180)
-        deltaangle += SIM_ANG180;
+    if (icyfloor && (deltaangle > SIM_ANG45) && (deltaangle < SIM_ANG90 + SIM_ANG45)) {
+        moveangle = lineangle - deltaangle;
+        movelen /= 2;
+        moveangle >>= SIM_ANGLETOFINESHIFT;
+        ctx->tmxmove = Sim_FixedMul(movelen, finecosine[moveangle]);
+        ctx->tmymove = Sim_FixedMul(movelen, map->finesine[moveangle]);
+    } else {
+        if (deltaangle > SIM_ANG180)
+            deltaangle += SIM_ANG180;
 
-    lineangle  >>= SIM_ANGLETOFINESHIFT;
-    deltaangle >>= SIM_ANGLETOFINESHIFT;
+        lineangle  >>= SIM_ANGLETOFINESHIFT;
+        deltaangle >>= SIM_ANGLETOFINESHIFT;
 
-    int32_t newlen = Sim_FixedMul(movelen, finecosine[deltaangle]);
-    ctx->tmxmove   = Sim_FixedMul(newlen, finecosine[lineangle]);
-    ctx->tmymove   = Sim_FixedMul(newlen, map->finesine[lineangle]);
+        int32_t newlen = Sim_FixedMul(movelen, finecosine[deltaangle]);
+        ctx->tmxmove   = Sim_FixedMul(newlen, finecosine[lineangle]);
+        ctx->tmymove   = Sim_FixedMul(newlen, map->finesine[lineangle]);
+    }
 }
 
 static inline int Sim_SlideTraverseCheckLine(SimStepCtx* ctx, int32_t line_idx, int32_t frac) {
@@ -797,22 +881,104 @@ static inline void Sim_SlideMove(SimStepCtx* ctx) {
     } while (!Sim_TryMove(ctx, st->x + ctx->tmxmove, st->y + ctx->tmymove));
 }
 
+static inline void Sim_AccumulateSectorFriction(const SimSector* sec, int32_t z, int32_t* friction, int32_t* movefactor) {
+    if (sec->has_friction &&
+        (sec->friction < *friction || *friction == SIM_ORIG_FRICTION) &&
+        z <= sec->floorheight) {
+        *friction   = sec->friction;
+        *movefactor = sec->movefactor;
+    }
+}
+
+static inline int32_t Sim_GetSectorFriction(const SimMapSnapshot* map, const SimPlayerState* st, int32_t* out_movefactor) {
+    int32_t friction   = SIM_ORIG_FRICTION;
+    int32_t movefactor = SIM_ORIG_FRICTION_FACTOR;
+
+    if ((map->compat_flags & SIM_COMPAT_VAR_FRICTION) && map->num_sectors > 0) {
+        int32_t ss_idx  = Sim_PointInSubsector(map, st->x, st->y);
+        int32_t sec_idx = map->subsectors[ss_idx].sector;
+        if (sec_idx >= 0 && sec_idx < map->num_sectors) {
+            Sim_AccumulateSectorFriction(&map->sectors[sec_idx], st->z, &friction, &movefactor);
+        }
+
+        /* also check sectors straddled by the player's bounding box (to match touching_sectorlist) */
+        int32_t box_l = st->x - st->radius;
+        int32_t box_r = st->x + st->radius;
+        int32_t box_b = st->y - st->radius;
+        int32_t box_t = st->y + st->radius;
+        int32_t xl = (box_l - map->bmaporgx) >> SIM_MAPBLOCKSHIFT;
+        int32_t xh = (box_r - map->bmaporgx) >> SIM_MAPBLOCKSHIFT;
+        int32_t yl = (box_b - map->bmaporgy) >> SIM_MAPBLOCKSHIFT;
+        int32_t yh = (box_t - map->bmaporgy) >> SIM_MAPBLOCKSHIFT;
+        int32_t bbox[4] = { box_t, box_b, box_l, box_r };
+
+        for (int32_t bx = xl; bx <= xh; ++bx) {
+            if (bx < 0 || bx >= map->bmapwidth) continue;
+            for (int32_t by = yl; by <= yh; ++by) {
+                if (by < 0 || by >= map->bmapheight) continue;
+                int32_t offset = map->blockmap[by * map->bmapwidth + bx];
+            if (map->compat_flags & SIM_COMPAT_SKIP_BLSTART)
+                offset++;
+            for (int32_t p = offset; p < map->blockmaplump_len; ++p) {
+                int32_t line_idx = map->blockmaplump[p];
+                    if (line_idx == -1) break;
+                    const SimLine* ld = &map->lines[line_idx];
+                    if (box_r <= ld->bbox[SIM_BOXLEFT]   || box_l >= ld->bbox[SIM_BOXRIGHT] ||
+                        box_t <= ld->bbox[SIM_BOXBOTTOM] || box_b >= ld->bbox[SIM_BOXTOP]) {
+                        continue;
+                    }
+                    if (Sim_BoxOnLineSide(bbox, ld) != -1) continue;
+                    if (ld->frontsector >= 0 && ld->frontsector < map->num_sectors) {
+                        Sim_AccumulateSectorFriction(&map->sectors[ld->frontsector], st->z, &friction, &movefactor);
+                    }
+                    if (ld->backsector >= 0 && ld->backsector < map->num_sectors && ld->backsector != ld->frontsector) {
+                        Sim_AccumulateSectorFriction(&map->sectors[ld->backsector], st->z, &friction, &movefactor);
+                    }
+                }
+            }
+        }
+    }
+
+    if (out_movefactor) *out_movefactor = movefactor;
+    return friction;
+}
+
+static inline int32_t Sim_GetMoveFactor(const SimMapSnapshot* map, const SimPlayerState* st) {
+    if (!(map->compat_flags & SIM_COMPAT_VAR_FRICTION)) {
+        return SIM_ORIG_FRICTION_FACTOR;
+    }
+
+    int32_t movefactor = SIM_ORIG_FRICTION_FACTOR;
+    int32_t friction   = Sim_GetSectorFriction(map, st, &movefactor);
+    if (friction < SIM_ORIG_FRICTION) {
+        int32_t momentum = Sim_AproxDistance(st->momx, st->momy);
+        if (momentum > (15000 << 2))
+            movefactor <<= 3;
+        else if (momentum > (15000 << 1))
+            movefactor <<= 2;
+        else if (momentum > 15000)
+            movefactor <<= 1;
+    }
+    return movefactor;
+}
+
 static inline void Sim_MovePlayer(const SimMapSnapshot* map, SimPlayerState* st, SimTicCmd cmd) {
     const int32_t* finecosine = map->finesine + (SIM_FINEANGLES / 4);
 
     st->angle += ((uint32_t)(uint16_t)cmd.angleturn) << 16;
     st->onground = (st->z <= st->floorz) ? 1 : 0;
 
-    if (st->onground) {
+    if (st->onground && (cmd.forwardmove | cmd.sidemove)) {
+        int32_t movefactor = Sim_GetMoveFactor(map, st);
         if (cmd.forwardmove) {
             uint32_t fine = st->angle >> SIM_ANGLETOFINESHIFT;
-            int32_t move  = (int32_t)cmd.forwardmove * SIM_ORIG_FRICTION_FACTOR;
+            int32_t move  = (int32_t)cmd.forwardmove * movefactor;
             st->momx += Sim_FixedMul(move, finecosine[fine]);
             st->momy += Sim_FixedMul(move, map->finesine[fine]);
         }
         if (cmd.sidemove) {
             uint32_t fine = (st->angle - SIM_ANG90) >> SIM_ANGLETOFINESHIFT;
-            int32_t move  = (int32_t)cmd.sidemove * SIM_ORIG_FRICTION_FACTOR;
+            int32_t move  = (int32_t)cmd.sidemove * movefactor;
             st->momx += Sim_FixedMul(move, finecosine[fine]);
             st->momy += Sim_FixedMul(move, map->finesine[fine]);
         }
@@ -841,7 +1007,10 @@ static inline void Sim_XYMovement(SimStepCtx* ctx, SimTicCmd cmd) {
     do {
         int32_t ptryx, ptryy;
 
-        if (xmove > SIM_MAXMOVE / 2 || ymove > SIM_MAXMOVE / 2) {
+        if (xmove > SIM_MAXMOVE / 2 ||
+            ymove > SIM_MAXMOVE / 2 ||
+            ((ctx->map->compat_flags & SIM_COMPAT_NEG_HALFSTEP) &&
+             (xmove < -SIM_MAXMOVE / 2 || ymove < -SIM_MAXMOVE / 2))) {
             ptryx = st->x + xmove / 2;
             ptryy = st->y + ymove / 2;
             xmove >>= 1;
@@ -865,6 +1034,10 @@ static inline void Sim_XYMovement(SimStepCtx* ctx, SimTicCmd cmd) {
         !(cmd.forwardmove | cmd.sidemove)) {
         st->momx = 0;
         st->momy = 0;
+    } else if (ctx->map->compat_flags & SIM_COMPAT_VAR_FRICTION) {
+        int32_t friction = Sim_GetSectorFriction(ctx->map, st, NULL);
+        st->momx = Sim_FixedMul(st->momx, friction);
+        st->momy = Sim_FixedMul(st->momy, friction);
     } else {
         /* 32-bit exact equivalent of Sim_FixedMul(mom, 0xe800) since |mom| <= 30*65536 */
         st->momx = (st->momx * 29) >> 5;

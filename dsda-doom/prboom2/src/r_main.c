@@ -1086,7 +1086,7 @@ static void R_RenderBSPNodes(void)
 void R_RenderPlayerView (player_t* player)
 {
 #ifdef XDRE
-  if (!player || !player->mo || !player->mo->subsector)
+  if (gamestate != GS_LEVEL || !player || !player->mo || !player->mo->subsector || !nodes || numnodes <= 0)
     return;
 #endif
   r_frame_count++;
@@ -1134,6 +1134,10 @@ void R_RenderPlayerView (player_t* player)
   FakeNetUpdate();
 
   if (V_IsSoftwareMode()) {
+#ifdef XDRE
+    if (gamestate != GS_LEVEL || !nodes || numnodes <= 0)
+      return;
+#endif
     DSDA_ADD_CONTEXT(sf_draw_masked);
     R_DrawMasked ();
     R_ResetColumnBuffer();

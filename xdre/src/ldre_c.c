@@ -1,10 +1,24 @@
-/* LDRE: C code
- * Authors: RamboBones, xepop, vita, almostmatt1, ooferdww */
+/* LDRE: C backend
+ * Author(s): RamboBones, xepop, vita, almostmatt1, ooferdww */
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <lz4.h>
+
+#ifdef __AVX2__
+#include <immintrin.h>
+#endif
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <direct.h>
+#else
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 #include "ldre_c.h"
 #include "doomtype.h"
@@ -16,6 +30,7 @@
 #include "g_game.h"
 #include "lprintf.h"
 #include "p_saveg.h"
+#include "p_spec.h"
 #include "p_map.h"
 #include "p_mobj.h"
 #include "r_draw.h"
@@ -25,6 +40,7 @@
 #include "p_setup.h"
 #include "dsda/args.h"
 #include "dsda/skill_info.h"
+#include "dsda/messenger.h"
 #include "d_main.h"
 #include "smooth.h"
 #include "r_fps.h"
@@ -37,7 +53,17 @@
 #define MAXPLAYERS 4
 #endif
 
-#define XDRE_SAVEGAMESIZE (16 * 1024 * 1024)
+#define XDRE_INIT_SAVEGAMESIZE 0x20000
+#define XDRE_REGION_SLOTS      256
+#define XDRE_MAX_REGIONS       512
+#define ITER_KEYFRAME_STRIDE   16   /* 1 keyframe + 15 xor deltas, slot 0 of every region is always a keyframe */
+#define XDRE_SAVE_RAM_BUDGET   (3ULL * 1024ULL * 1024ULL * 1024ULL) /* 3 GB */
+#define XDRE_MAX_LOCAL_SLOTS   100
+
+#define LDSP_MAGIC_LEN 8
+static const char LDSP_MAGIC[LDSP_MAGIC_LEN] = {'L','D','S','P','V','2','\0','\0'};
+#define LDSP_VERSION 2u
+#define LDSP_MAX_COMP_BYTES (64u * 1024u * 1024u)
 
 extern int numvertexes;
 extern vertex_t* vertexes;
@@ -92,14 +118,133 @@ float angles = 16384.0f;
 typedef struct {
     int tic;
     int lmp_tic;
-    byte* save;
-    size_t size;
-    size_t capacity;
+    int map;
+    byte* save;       /* lz4 compressed payload (keyframe or intraregion xor delta) */
+    size_t comp_size;
+    size_t raw_size;
+    int is_delta;     /* 1 if xor-diffed against preceding slot in the same region */
+    uint64_t disk_offset; /* byte offset inside reg->temp_path when spilled */
 } xSavepoint_t;
+
+typedef struct {
+    xSavepoint_t slots[XDRE_REGION_SLOTS];
+    int count;
+    int min_tic;
+    int max_tic;
+    int on_disk;          /* 1 if payloads are currently evicted from ram */
+    int disk_valid;       /* 1 if temp_path already holds an exact copy of slots[0..count-1] */
+    uint32_t region_id;   /* unique monotonic id for temp_path filename */
+    size_t comp_bytes;
+    uint64_t last_use;
+    char temp_path[512];
+} xSaveRegion_t;
+
+typedef struct {
+    char     magic[LDSP_MAGIC_LEN];
+    uint32_t version;
+    int32_t  compat_level;
+    int32_t  max_tic;
+    uint64_t hash_lo;
+    uint64_t hash_hi;
+    int32_t  map_count;
+    int32_t  iter_count;
+    int32_t  reserved0;
+    int32_t  reserved1;
+} xLdspHeader_t;
+
+typedef struct {
+    int32_t  slot_index;
+    int32_t  tic;
+    int32_t  lmp_tic;
+    int32_t  map;
+    uint32_t comp_size;
+    uint32_t raw_size;
+    int32_t  is_delta;
+    int32_t  reserved1;
+} xLdspSlotHeader_t;
 
 #define MAXSSP 100
 
 static xSavepoint_t savepoints[MAXSSP];
+static xSavepoint_t s_local_slots[XDRE_MAX_LOCAL_SLOTS];
+static int s_local_count = 0;
+static int s_local_slot_limit = 10;
+static xSaveRegion_t* s_regions[XDRE_MAX_REGIONS];
+static int s_region_count = 0;
+static size_t s_resident_bytes = 0;
+static uint64_t s_region_lru_clock = 1;
+static uint32_t s_next_region_id = 1;
+static uint64_t s_session_hash = 0;
+
+static int savepoints_paused = 0;
+static int iter_anchor_interval = 200;
+
+static byte* s_loadRawBuf = NULL;
+static size_t s_loadRawCap = 0;
+static int s_cachedMapSlot = -1;
+static int s_cachedMapTic = 0;
+
+static byte* s_serRawBuf = NULL;
+static size_t s_serRawCap = 0;
+
+static byte* s_compScratchBuf = NULL;
+static size_t s_compScratchCap = 0;
+static void* s_lz4State = NULL;
+
+static byte* s_iterPrevRaw = NULL;
+static size_t s_iterPrevRawSize = 0;
+static size_t s_iterPrevRawCap = 0;
+static int s_iterPrevReg = -1;
+static int s_iterPrevSlot = -1;
+
+static byte* s_scratchXor = NULL;
+static size_t s_scratchXorCap = 0;
+
+void x_setSavepointSessionHash(uint64_t hash64) {
+    s_session_hash = hash64;
+}
+
+static void x_freeSaveSlot(xSavepoint_t* sp);
+
+void x_setLocalSavepointSlots(int slots) {
+    if (slots < 1) slots = 1;
+    if (slots > XDRE_MAX_LOCAL_SLOTS) slots = XDRE_MAX_LOCAL_SLOTS;
+    s_local_slot_limit = slots;
+    if (s_local_count > s_local_slot_limit) {
+        int drop = s_local_count - s_local_slot_limit;
+        int i;
+        for (i = 0; i < drop; ++i) {
+            x_freeSaveSlot(&s_local_slots[i]);
+        }
+        memmove(&s_local_slots[0], &s_local_slots[drop],
+                sizeof(xSavepoint_t) * (size_t)s_local_slot_limit);
+        memset(&s_local_slots[s_local_slot_limit], 0,
+               sizeof(xSavepoint_t) * (size_t)drop);
+        s_local_count = s_local_slot_limit;
+    }
+}
+
+int x_getLocalSavepointSlots(void) {
+    return s_local_slot_limit;
+}
+
+void x_setIterAnchorInterval(int tics) {
+    if (tics < 40) tics = 40;
+    if (tics > 5000) tics = 5000;
+    iter_anchor_interval = tics;
+}
+
+int x_getIterAnchorInterval(void) {
+    return iter_anchor_interval;
+}
+
+void x_setSavepointsPaused(int paused) {
+    savepoints_paused = paused ? 1 : 0;
+}
+
+int x_getSavepointsPaused(void) {
+    return savepoints_paused;
+}
 
 int x_longtics = 0;
 int usedHeader = 1;
@@ -527,48 +672,335 @@ void x_initHeader(unsigned char* demo_p) {
     }
 }
 
-void x_clearMapSavepoints(void) {
-    int i;
-    for (i = 1; i < MAXSSP; ++i) {
-        if (savepoints[i].save) {
-            free(savepoints[i].save);
-            savepoints[i].save = NULL;
+static void x_freeSaveSlot(xSavepoint_t* sp) {
+    if (!sp) return;
+    if (sp >= &savepoints[0] && sp < &savepoints[MAXSSP]) {
+        int idx = (int)(sp - &savepoints[0]);
+        if (idx == s_cachedMapSlot) {
+            s_cachedMapSlot = -1;
+            s_cachedMapTic = 0;
         }
-        savepoints[i].tic = 0;
-        savepoints[i].lmp_tic = 0;
-        savepoints[i].size = 0;
-        savepoints[i].capacity = 0;
+    }
+    if (sp->save) {
+        free(sp->save);
+        sp->save = NULL;
+    }
+    sp->tic = 0;
+    sp->lmp_tic = 0;
+    sp->map = 0;
+    sp->comp_size = 0;
+    sp->raw_size = 0;
+    sp->is_delta = 0;
+}
+
+static void x_buildRegionTempPath(uint32_t regionId, char* outPath, size_t outSize) {
+    char baseDir[384];
+#ifdef _WIN32
+    DWORD len = GetTempPathA((DWORD)sizeof(baseDir), baseDir);
+    if (len == 0 || len >= sizeof(baseDir) - 32) {
+        snprintf(baseDir, sizeof(baseDir), ".");
+    }
+    snprintf(outPath, outSize, "%s\\ldre_sp_cache", baseDir);
+    _mkdir(outPath);
+    snprintf(outPath, outSize, "%s\\ldre_sp_cache\\%016llx_%04u.ldrg",
+             baseDir, (unsigned long long)s_session_hash, (unsigned)regionId);
+#else
+    snprintf(baseDir, sizeof(baseDir), "/tmp/ldre_sp_cache");
+    mkdir(baseDir, 0755);
+    snprintf(outPath, outSize, "%s/%016llx_%04u.ldrg",
+             baseDir, (unsigned long long)s_session_hash, (unsigned)regionId);
+#endif
+}
+
+static void x_deleteRegionTempFile(xSaveRegion_t* reg) {
+    if (reg && reg->temp_path[0] != '\0') {
+        remove(reg->temp_path);
+        reg->temp_path[0] = '\0';
+    }
+    if (reg) {
+        reg->on_disk = 0;
+        reg->disk_valid = 0;
     }
 }
 
+static void x_freeRegion(xSaveRegion_t* reg) {
+    int i;
+    if (!reg) return;
+    if (!reg->on_disk && s_resident_bytes >= reg->comp_bytes) {
+        s_resident_bytes -= reg->comp_bytes;
+    } else if (!reg->on_disk) {
+        s_resident_bytes = 0;
+    }
+    for (i = 0; i < reg->count; ++i) {
+        free(reg->slots[i].save);
+        reg->slots[i].save = NULL;
+    }
+    x_deleteRegionTempFile(reg);
+    free(reg);
+}
+
+static int x_spillRegionToDisk(int regIdx) {
+    if (regIdx < 0 || regIdx >= s_region_count) return 0;
+    xSaveRegion_t* reg = s_regions[regIdx];
+    if (!reg || reg->on_disk || reg->count <= 0) return 1;
+
+    /* already on disk and unmodified, just drop ram payloads without disk i/o */
+    if (reg->disk_valid && reg->temp_path[0] != '\0') {
+        int i;
+        for (i = 0; i < reg->count; ++i) {
+            free(reg->slots[i].save);
+            reg->slots[i].save = NULL;
+        }
+        if (s_resident_bytes >= reg->comp_bytes) {
+            s_resident_bytes -= reg->comp_bytes;
+        } else {
+            s_resident_bytes = 0;
+        }
+        reg->on_disk = 1;
+        return 1;
+    }
+
+    char path[512];
+    x_buildRegionTempPath(reg->region_id, path, sizeof(path));
+
+    FILE* f = fopen(path, "wb");
+    if (!f) return 0;
+
+    int i;
+    uint64_t curOffset = 0;
+    for (i = 0; i < reg->count; ++i) {
+        xSavepoint_t* sp = &reg->slots[i];
+        sp->disk_offset = curOffset;
+        if (!sp->save || sp->comp_size == 0 ||
+            fwrite(sp->save, 1, sp->comp_size, f) != sp->comp_size) {
+            fclose(f);
+            remove(path);
+            return 0;
+        }
+        curOffset += (uint64_t)sp->comp_size;
+    }
+
+    if (fclose(f) != 0) {
+        remove(path);
+        return 0;
+    }
+
+    /* disk write succeeded? safe to free ram payloads */
+    for (i = 0; i < reg->count; ++i) {
+        free(reg->slots[i].save);
+        reg->slots[i].save = NULL;
+    }
+    if (s_resident_bytes >= reg->comp_bytes) {
+        s_resident_bytes -= reg->comp_bytes;
+    } else {
+        s_resident_bytes = 0;
+    }
+    snprintf(reg->temp_path, sizeof(reg->temp_path), "%s", path);
+    reg->on_disk = 1;
+	reg->disk_valid = 1;
+    return 1;
+}
+
+static void x_enforceRamBudget(int protectedRegIdx) {
+    while (s_resident_bytes > XDRE_SAVE_RAM_BUDGET) {
+        int victim = -1;
+        uint64_t oldestUse = UINT64_MAX;
+        int i;
+        for (i = 0; i < s_region_count; ++i) {
+            if (i == protectedRegIdx) continue;
+            xSaveRegion_t* r = s_regions[i];
+            if (r && !r->on_disk && r->count > 0 && r->last_use < oldestUse) {
+                oldestUse = r->last_use;
+                victim = i;
+            }
+        }
+        if (victim < 0) break;
+        if (!x_spillRegionToDisk(victim)) break;
+    }
+}
+
+static int x_loadRegionFromDisk(int regIdx) {
+    if (regIdx < 0 || regIdx >= s_region_count) return 0;
+    xSaveRegion_t* reg = s_regions[regIdx];
+    if (!reg) return 0;
+    if (!reg->on_disk) {
+        reg->last_use = ++s_region_lru_clock;
+        return 1;
+    }
+    if (reg->temp_path[0] == '\0') return 0;
+
+    FILE* f = fopen(reg->temp_path, "rb");
+    if (!f) return 0;
+
+    byte** staged = (byte**)calloc((size_t)reg->count, sizeof(byte*));
+    if (!staged) { fclose(f); return 0; }
+
+    int ok = 1;
+    int i;
+    for (i = 0; i < reg->count; ++i) {
+        size_t sz = reg->slots[i].comp_size;
+        if (sz == 0 || sz > LDSP_MAX_COMP_BYTES) { ok = 0; break; }
+        staged[i] = (byte*)malloc(sz);
+        if (!staged[i] || fread(staged[i], 1, sz, f) != sz) {
+            ok = 0;
+            break;
+        }
+    }
+    fclose(f);
+
+    if (!ok) {
+        for (i = 0; i < reg->count; ++i) free(staged[i]);
+        free(staged);
+        return 0;
+    }
+
+    for (i = 0; i < reg->count; ++i) {
+        reg->slots[i].save = staged[i];
+    }
+    free(staged);
+
+    reg->on_disk = 0;
+    reg->last_use = ++s_region_lru_clock;
+    s_resident_bytes += reg->comp_bytes;
+    x_enforceRamBudget(regIdx);
+    return 1;
+}
+
+void x_clearMapSavepoints(void) {
+    int i;
+    for (i = 1; i < MAXSSP; ++i) {
+        x_freeSaveSlot(&savepoints[i]);
+    }
+}
+
+static void x_clearLocalSavepoints(void) {
+    int i;
+    for (i = 0; i < s_local_count; ++i) {
+        x_freeSaveSlot(&s_local_slots[i]);
+    }
+    s_local_count = 0;
+}
+
 void x_clearUserSavepoint(void) {
-    savepoints[0].tic = 0;
-    savepoints[0].size = 0;
+    int i;
+    x_freeSaveSlot(&savepoints[0]);
+    x_clearLocalSavepoints();
+    for (i = 0; i < s_region_count; ++i) {
+        x_freeRegion(s_regions[i]);
+        s_regions[i] = NULL;
+    }
+    s_region_count = 0;
+    s_resident_bytes = 0;
+
+    s_iterPrevReg = -1;
+    s_iterPrevSlot = -1;
+    s_iterPrevRawSize = 0;
 }
 
 void x_clearAllSavepoints(void) {
     x_clearUserSavepoint();
     x_clearMapSavepoints();
+    free(s_loadRawBuf);
+    s_loadRawBuf = NULL;
+    s_loadRawCap = 0;
+    free(s_serRawBuf);
+    s_serRawBuf = NULL;
+    s_serRawCap = 0;
+    free(s_compScratchBuf);
+    s_compScratchBuf = NULL;
+    s_compScratchCap = 0;
+    free(s_lz4State);
+    s_lz4State = NULL;
     save_p = savebuffer = NULL;
+	free(s_iterPrevRaw);
+    s_iterPrevRaw = NULL;
+    s_iterPrevRawSize = 0;
+    s_iterPrevRawCap = 0;
+    s_iterPrevReg = -1;
+    s_iterPrevSlot = -1;
+    free(s_scratchXor);
+    s_scratchXor = NULL;
+    s_scratchXorCap = 0;
 }
 
 void x_invalidateSavepointsFrom(int tic) {
     int i;
 
     if (savepoints[0].tic >= tic) {
-        x_clearUserSavepoint();
+        x_freeSaveSlot(&savepoints[0]);
     }
 
     for (i = 1; i < MAXSSP; ++i) {
         if (savepoints[i].save && savepoints[i].tic >= tic) {
-            free(savepoints[i].save);
-            savepoints[i].save = NULL;
-            savepoints[i].tic = 0;
-            savepoints[i].lmp_tic = 0;
-            savepoints[i].size = 0;
-            savepoints[i].capacity = 0;
+            x_freeSaveSlot(&savepoints[i]);
         }
     }
+
+    while (s_region_count > 0) {
+        xSaveRegion_t* reg = s_regions[s_region_count - 1];
+        if (!reg || reg->count <= 0 || reg->min_tic >= tic) {
+            x_freeRegion(reg);
+            s_regions[s_region_count - 1] = NULL;
+            --s_region_count;
+            continue;
+        }
+        if (reg->max_tic >= tic) {
+            /* partially truncate tail of this region */
+            if (reg->on_disk) {
+                if (!x_loadRegionFromDisk(s_region_count - 1)) {
+                    x_freeRegion(reg);
+                    s_regions[s_region_count - 1] = NULL;
+                    --s_region_count;
+                    continue;
+                }
+                x_deleteRegionTempFile(reg);
+            }
+            while (reg->count > 0 && reg->slots[reg->count - 1].tic >= tic) {
+                int idx = reg->count - 1;
+                size_t sz = reg->slots[idx].comp_size;
+                free(reg->slots[idx].save);
+                reg->slots[idx].save = NULL;
+                if (reg->comp_bytes >= sz) reg->comp_bytes -= sz;
+                if (s_resident_bytes >= sz) s_resident_bytes -= sz;
+                reg->count--;
+            }
+            if (reg->count == 0) {
+                x_freeRegion(reg);
+                s_regions[s_region_count - 1] = NULL;
+                --s_region_count;
+            } else {
+                reg->max_tic = reg->slots[reg->count - 1].tic;
+            }
+        }
+        break;
+    }
+	
+    while (s_local_count > 0 && s_local_slots[s_local_count - 1].tic >= tic) {
+        x_freeSaveSlot(&s_local_slots[s_local_count - 1]);
+        --s_local_count;
+    }
+
+    s_iterPrevReg = -1;
+    s_iterPrevSlot = -1;
+    s_iterPrevRawSize = 0;
+}
+
+static int x_findBestIterSavepoint(int dest, int* outRegIdx, int* outSlotIdx) {
+    int r, s;
+    if (s_region_count <= 0)
+        return 0;
+    for (r = s_region_count - 1; r >= 0; --r) {
+        xSaveRegion_t* reg = s_regions[r];
+        if (!reg || reg->count <= 0 || reg->min_tic > dest) continue;
+        for (s = reg->count - 1; s >= 0; --s) {
+            if (reg->slots[s].tic <= dest) {
+                if (outRegIdx) *outRegIdx = r;
+                if (outSlotIdx) *outSlotIdx = s;
+                return 1;
+            }
+        }
+    }
+    return 0;
 }
 
 static int x_getSavepointIndex(int dest) {
@@ -579,62 +1011,363 @@ static int x_getSavepointIndex(int dest) {
     if (map > MAXSSP - 1)
         map = MAXSSP - 1;
 
-    if (savepoints[0].save && savepoints[0].tic < dest) {
+    if (savepoints[0].save && savepoints[0].tic <= dest) {
         index = 0;
         savetic = savepoints[0].tic;
     }
 
     for (; map > 0; --map) {
-        if (savetic <= savepoints[map].tic && savepoints[map].tic < dest) {
+        if (savetic <= savepoints[map].tic && savepoints[map].tic <= dest) {
             index = map;
             break;
         }
     }
-
     return index;
 }
 
-int x_getSavepointTic(int dest) {
-    int index = x_getSavepointIndex(dest);
-    if (index < 0)
-        return 0;
-    return savepoints[index].tic;
+static int x_findBestLocalSavepoint(int dest) {
+    int i;
+    if (s_local_count <= 0)
+        return -1;
+    for (i = s_local_count - 1; i >= 0; --i) {
+        if (s_local_slots[i].save && s_local_slots[i].tic <= dest) {
+            return i;
+        }
+    }
+    return -1;
 }
 
-int x_setSavepoint(int isUserSave) {
-    int map = gamemap;
+int x_getCoarseSavepointTic(int dest) {
+    int bestTic = 0;
+    int baseIdx = x_getSavepointIndex(dest);
+    if (baseIdx >= 0 && savepoints[baseIdx].tic > bestTic) {
+        bestTic = savepoints[baseIdx].tic;
+    }
+    int rIdx = -1, sIdx = -1;
+    if (x_findBestIterSavepoint(dest, &rIdx, &sIdx)) {
+        int t = s_regions[rIdx]->slots[sIdx].tic;
+        if (t > bestTic) bestTic = t;
+    }
+    return bestTic;
+}
+
+int x_getSavepointTic(int dest) {
+    int bestTic = x_getCoarseSavepointTic(dest);
+    int localIdx = x_findBestLocalSavepoint(dest);
+    if (localIdx >= 0 && s_local_slots[localIdx].tic > bestTic) {
+        bestTic = s_local_slots[localIdx].tic;
+    }
+    return bestTic;
+}
+
+/* exclude the highest savepoint so tail edits don't invalidate exported files
+ * tailor-made for me actually lol */
+static int x_computeExportCutoffTic(void) {
+    int highest = 0;
+    if (s_region_count > 0 && s_regions[s_region_count - 1] &&
+        s_regions[s_region_count - 1]->max_tic > highest) {
+        highest = s_regions[s_region_count - 1]->max_tic;
+    }
+    if (savepoints[0].save && savepoints[0].tic > highest) {
+        highest = savepoints[0].tic;
+    }
+    return highest;
+}
+
+int x_getMaxExportableSavepointTic(void) {
+    int cutoff = x_computeExportCutoffTic();
+    int maxTic = 0;
+    int i, r, s;
+
+    for (i = 0; i < MAXSSP; ++i) {
+        if (savepoints[i].save && (cutoff == 0 || savepoints[i].tic < cutoff)) {
+            if (savepoints[i].tic > maxTic) maxTic = savepoints[i].tic;
+        }
+    }
+    for (r = 0; r < s_region_count; ++r) {
+        xSaveRegion_t* reg = s_regions[r];
+        if (!reg) continue;
+        for (s = 0; s < reg->count; ++s) {
+            if (reg->slots[s].tic < cutoff && reg->slots[s].tic > maxTic) {
+                maxTic = reg->slots[s].tic;
+            }
+        }
+    }
+    return maxTic;
+}
+
+static int x_writeSlotToFile(FILE* f, int slotIndex, const xSavepoint_t* sp, const byte* payload) {
+    xLdspSlotHeader_t sh;
+    memset(&sh, 0, sizeof(sh));
+    sh.slot_index = slotIndex;
+    sh.tic        = sp->tic;
+    sh.lmp_tic    = sp->lmp_tic;
+    sh.map        = sp->map;
+    sh.comp_size  = (uint32_t)sp->comp_size;
+    sh.raw_size   = (uint32_t)sp->raw_size;
+    sh.is_delta   = sp->is_delta;
+
+    if (fwrite(&sh, sizeof(sh), 1, f) != 1) return 0;
+    if (sp->comp_size > 0 && fwrite(payload, 1, sp->comp_size, f) != sp->comp_size) return 0;
+    return 1;
+}
+
+int x_exportSavepoints(const char* filepath, uint64_t hashLo, uint64_t hashHi, int maxTic) {
+    if (!filepath || filepath[0] == '\0' || maxTic <= 0) return 0;
+
+    int cutoff = x_computeExportCutoffTic();
+    int mapCount = 0, iterCount = 0;
+    int i, r, s;
+
+    for (i = 0; i < MAXSSP; ++i) {
+        if (savepoints[i].save && savepoints[i].comp_size > 0 &&
+            (cutoff == 0 || savepoints[i].tic < cutoff)) {
+            ++mapCount;
+        }
+    }
+    for (r = 0; r < s_region_count; ++r) {
+        xSaveRegion_t* reg = s_regions[r];
+        if (!reg) continue;
+        for (s = 0; s < reg->count; ++s) {
+            if (reg->slots[s].comp_size > 0 && reg->slots[s].tic < cutoff) {
+                ++iterCount;
+            }
+        }
+    }
+
+    if (mapCount + iterCount == 0) return 0;
+
+    FILE* f = fopen(filepath, "wb");
+    if (!f) return 0;
+
+    xLdspHeader_t hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    memcpy(hdr.magic, LDSP_MAGIC, LDSP_MAGIC_LEN);
+    hdr.version      = LDSP_VERSION;
+    hdr.compat_level = compatibility_level;
+    hdr.max_tic      = maxTic;
+    hdr.hash_lo      = hashLo;
+    hdr.hash_hi      = hashHi;
+    hdr.map_count    = mapCount;
+    hdr.iter_count   = iterCount;
+
+    if (fwrite(&hdr, sizeof(hdr), 1, f) != 1) { fclose(f); return 0; }
+
+    for (i = 0; i < MAXSSP; ++i) {
+        if (savepoints[i].save && savepoints[i].comp_size > 0 &&
+            (cutoff == 0 || savepoints[i].tic < cutoff)) {
+            if (!x_writeSlotToFile(f, i, &savepoints[i], savepoints[i].save)) { fclose(f); return 0; }
+        }
+    }
+
+    /* stream both resident and spilled regions into unified ldsp file */
+    byte* tmpBuf = NULL;
+    size_t tmpCap = 0;
+
+    for (r = 0; r < s_region_count; ++r) {
+        xSaveRegion_t* reg = s_regions[r];
+        if (!reg || reg->count <= 0) continue;
+
+        FILE* rf = NULL;
+        if (reg->on_disk) {
+            rf = fopen(reg->temp_path, "rb");
+            if (!rf) { free(tmpBuf); fclose(f); return 0; }
+        }
+
+        for (s = 0; s < reg->count; ++s) {
+            const xSavepoint_t* sp = &reg->slots[s];
+            const byte* payload = sp->save;
+            if (reg->on_disk) {
+                if (sp->comp_size > tmpCap) {
+                    byte* grown = (byte*)realloc(tmpBuf, sp->comp_size);
+                    if (!grown) { free(tmpBuf); fclose(rf); fclose(f); return 0; }
+                    tmpBuf = grown;
+                    tmpCap = sp->comp_size;
+                }
+                if (fread(tmpBuf, 1, sp->comp_size, rf) != sp->comp_size) {
+                    free(tmpBuf); fclose(rf); fclose(f); return 0;
+                }
+                payload = tmpBuf;
+            }
+            if (sp->comp_size > 0 && sp->tic < cutoff) {
+                if (!payload || !x_writeSlotToFile(f, 0, sp, payload)) {
+                    free(tmpBuf); if (rf) fclose(rf); fclose(f); return 0;
+                }
+            }
+        }
+        if (rf) fclose(rf);
+    }
+
+    free(tmpBuf);
+    fclose(f);
+    return 1;
+}
+
+static int x_readSlotFromFile(FILE* f, xSavepoint_t* dst, int* outSlotIndex) {
+    xLdspSlotHeader_t sh;
+    if (fread(&sh, sizeof(sh), 1, f) != 1) return 0;
+    if (sh.comp_size == 0 || sh.comp_size > LDSP_MAX_COMP_BYTES) return 0;
+    if (sh.raw_size == 0 || sh.raw_size > (uint32_t)LZ4_MAX_INPUT_SIZE) return 0;
+    if (sh.tic < 0) return 0;
+
+    byte* buf = (byte*)malloc(sh.comp_size);
+    if (!buf) return 0;
+    if (fread(buf, 1, sh.comp_size, f) != sh.comp_size) {
+        free(buf);
+        return 0;
+    }
+
+    dst->tic       = sh.tic;
+    dst->lmp_tic   = sh.lmp_tic;
+    dst->map       = sh.map;
+    dst->save      = buf;
+    dst->comp_size = sh.comp_size;
+    dst->raw_size  = sh.raw_size;
+    dst->is_delta  = sh.is_delta ? 1 : 0;
+    if (outSlotIndex) *outSlotIndex = sh.slot_index;
+    return 1;
+}
+
+int x_importSavepoints(const char* filepath,
+                       int (*verifyHashFn)(int maxTic, uint64_t fileHashLo, uint64_t fileHashHi),
+                       char* errBuf, size_t errBufSize) {
+    if (errBuf && errBufSize > 0) errBuf[0] = '\0';
+    if (!filepath || filepath[0] == '\0' || !verifyHashFn) {
+        if (errBuf && errBufSize > 0) snprintf(errBuf, errBufSize, "Invalid arguments.");
+        return 0;
+    }
+
+    FILE* f = fopen(filepath, "rb");
+    if (!f) {
+        if (errBuf && errBufSize > 0) snprintf(errBuf, errBufSize, "Failed to open savepoint file.");
+        return 0;
+    }
+
+    xLdspHeader_t hdr;
+    if (fread(&hdr, sizeof(hdr), 1, f) != 1 ||
+        memcmp(hdr.magic, LDSP_MAGIC, LDSP_MAGIC_LEN) != 0 ||
+        hdr.version != LDSP_VERSION) {
+        fclose(f);
+        if (errBuf && errBufSize > 0) snprintf(errBuf, errBufSize, "Not a valid LDRE v2 savepoint file.");
+        return 0;
+    }
+
+    if (hdr.compat_level != compatibility_level ||
+        hdr.max_tic <= 0 ||
+        !verifyHashFn(hdr.max_tic, hdr.hash_lo, hdr.hash_hi)) {
+        fclose(f);
+        if (errBuf && errBufSize > 0) snprintf(errBuf, errBufSize, "Savepoint file is invalid for the current demo.");
+        return 0;
+    }
+
+    int maxTotalIter = XDRE_MAX_REGIONS * XDRE_REGION_SLOTS;
+    if (hdr.map_count < 0 || hdr.map_count > MAXSSP ||
+        hdr.iter_count < 0 || hdr.iter_count > maxTotalIter) {
+        fclose(f);
+        if (errBuf && errBufSize > 0) snprintf(errBuf, errBufSize, "Corrupt savepoint counts in file.");
+        return 0;
+    }
+
+    xSavepoint_t* tmpMap = (xSavepoint_t*)calloc(MAXSSP, sizeof(xSavepoint_t));
+    if (!tmpMap) {
+        fclose(f);
+        if (errBuf && errBufSize > 0) snprintf(errBuf, errBufSize, "Out of memory.");
+        return 0;
+    }
+
+    int ok = 1;
+    int i;
+    for (i = 0; i < hdr.map_count && ok; ++i) {
+        xSavepoint_t sp;
+        int idx = -1;
+        memset(&sp, 0, sizeof(sp));
+        if (!x_readSlotFromFile(f, &sp, &idx) || idx < 0 || idx >= MAXSSP) {
+            free(sp.save);
+            ok = 0;
+            break;
+        }
+        if (tmpMap[idx].save) free(tmpMap[idx].save);
+        tmpMap[idx] = sp;
+    }
+
+    if (!ok) {
+        for (i = 0; i < MAXSSP; ++i) free(tmpMap[i].save);
+        free(tmpMap);
+        fclose(f);
+        if (errBuf && errBufSize > 0) snprintf(errBuf, errBufSize, "Corrupt or truncated savepoint file.");
+        return 0;
+    }
+
+    /* commit map savepoints and stream iterative savepoints into regions (auto spilling > 3 gb) */
+    x_clearUserSavepoint();
+    x_clearMapSavepoints();
+    memcpy(savepoints, tmpMap, sizeof(xSavepoint_t) * MAXSSP);
+    free(tmpMap);
+
+    for (i = 0; i < hdr.iter_count; ++i) {
+        xSavepoint_t sp;
+        memset(&sp, 0, sizeof(sp));
+        if (!x_readSlotFromFile(f, &sp, NULL)) {
+            ok = 0;
+            break;
+        }
+
+        if (s_region_count == 0 || s_regions[s_region_count - 1]->count >= XDRE_REGION_SLOTS) {
+            if (s_region_count >= XDRE_MAX_REGIONS) {
+                free(sp.save);
+                break;
+            }
+            xSaveRegion_t* nr = (xSaveRegion_t*)calloc(1, sizeof(xSaveRegion_t));
+            if (!nr) { free(sp.save); ok = 0; break; }
+            nr->region_id = s_next_region_id++;
+            nr->min_tic = sp.tic;
+            nr->max_tic = sp.tic;
+            nr->last_use = ++s_region_lru_clock;
+            s_regions[s_region_count++] = nr;
+        }
+
+        int curRegIdx = s_region_count - 1;
+        xSaveRegion_t* reg = s_regions[curRegIdx];
+        if (reg->count == 0 && sp.is_delta) {
+            free(sp.save);
+            ok = 0;
+            break;
+        }
+        reg->slots[reg->count++] = sp;
+        reg->max_tic = sp.tic;
+        reg->comp_bytes += sp.comp_size;
+        reg->last_use = ++s_region_lru_clock;
+        s_resident_bytes += sp.comp_size;
+
+        if (s_resident_bytes > XDRE_SAVE_RAM_BUDGET) {
+            x_enforceRamBudget(curRegIdx);
+        }
+    }
+
+    fclose(f);
+
+    if (!ok) {
+        x_clearUserSavepoint();
+        x_clearMapSavepoints();
+        if (errBuf && errBufSize > 0) snprintf(errBuf, errBufSize, "Corrupt or truncated savepoint file.");
+        return 0;
+    }
+
+    s_cachedMapSlot = -1;
+    s_cachedMapTic = 0;
+    return 1;
+}
+
+static size_t x_serializeCurrentState(byte** outBuf) {
     int i;
     int tic_diff;
-
-    if (gamestate != GS_LEVEL || gameaction != ga_nothing) {
-        save_p = savebuffer = NULL;
-        return 1;
+    if (!s_serRawBuf) {
+        s_serRawBuf = (byte*)malloc(XDRE_INIT_SAVEGAMESIZE);
+        if (!s_serRawBuf) return 0;
+        s_serRawCap = XDRE_INIT_SAVEGAMESIZE;
     }
 
-    if (map < 0)
-        map = 0;
-    else if (map >= MAXSSP)
-        map = MAXSSP - 1;
-
-    /* user and auto at slot 0 */
-    if (leveltime != 1 || isUserSave != 0)
-        map = 0;
-
-    if (!savepoints[map].save) {
-        savepoints[map].save = (byte*)malloc(XDRE_SAVEGAMESIZE);
-        if (!savepoints[map].save)
-            return 1;
-        savepoints[map].capacity = XDRE_SAVEGAMESIZE;
-    }
-
-    savepoints[map].tic = gametic;
-    if (map > 0) {
-        extern unsigned int x_getCurrentLmpTic(void);
-        savepoints[map].lmp_tic = (int)x_getCurrentLmpTic();
-    }
-
-    /* pass full buffer to avoid overloading CheckSaveGame */
-    P_SetSaveBuffer(savepoints[map].save, (int)savepoints[map].capacity);
+    P_SetSaveBuffer(s_serRawBuf, (int)s_serRawCap);
 
     *save_p++ = (byte)compatibility_level;
     *save_p++ = (byte)gameskill;
@@ -644,6 +1377,8 @@ int x_setSavepoint(int isUserSave) {
     for (i = 0; i < 4; ++i) {
         *save_p++ = (byte)playeringame[i];
     }
+    *save_p++ = (byte)(netgame ? 1 : 0);
+    *save_p++ = (byte)deathmatch;
 
     *save_p++ = (idmusnum > 0 && idmusnum < 255) ? (byte)idmusnum : 0;
     save_p = G_WriteOptions(save_p);
@@ -658,7 +1393,6 @@ int x_setSavepoint(int isUserSave) {
     memcpy(save_p, &tic_diff, sizeof(tic_diff));
     save_p += sizeof(tic_diff);
 
-    /* dsda_archiveall ripoff */
     P_ArchiveACS();
     P_ArchivePlayers();
     P_ThinkerToIndex();
@@ -673,37 +1407,479 @@ int x_setSavepoint(int isUserSave) {
     P_ArchiveRNG();
     P_ArchiveMap();
 
+    CheckSaveGame(1);
     *save_p++ = 0xe6;
 
-    /* update pointer if realloc was called */
-    savepoints[map].save = savebuffer;
-    savepoints[map].size = (size_t)(save_p - savebuffer);
-    if (savepoints[map].size > savepoints[map].capacity) {
-        savepoints[map].capacity = savepoints[map].size;
+    size_t rawSize = (size_t)(save_p - savebuffer);
+    s_serRawBuf = savebuffer;
+    if (rawSize > s_serRawCap) {
+        s_serRawCap = rawSize;
+    }
+    *outBuf = s_serRawBuf;
+    save_p = savebuffer = NULL;
+    return rawSize;
+}
+
+static int x_storeCompressedSlot(xSavepoint_t* slot, const byte* payload, size_t rawSize, int isDelta) {
+    if (!slot || !payload || rawSize == 0 || rawSize > (size_t)LZ4_MAX_INPUT_SIZE) return 0;
+
+    int bound = LZ4_compressBound((int)rawSize);
+    if (bound <= 0) return 0;
+
+    if ((size_t)bound > s_compScratchCap) {
+        byte* grown = (byte*)realloc(s_compScratchBuf, (size_t)bound);
+        if (!grown) return 0;
+        s_compScratchBuf = grown;
+        s_compScratchCap = (size_t)bound;
+    }
+    if (!s_lz4State) {
+        s_lz4State = malloc((size_t)LZ4_sizeofState());
+        if (!s_lz4State) return 0;
     }
 
-    save_p = savebuffer = NULL;
+    int accel = isDelta ? 2 : 1;
+    int compLen = LZ4_compress_fast_extState(s_lz4State, (const char*)payload, (char*)s_compScratchBuf,
+                                             (int)rawSize, bound, accel);
+    if (compLen <= 0) return 0;
+
+    byte* compBuf = (byte*)malloc((size_t)compLen);
+    if (!compBuf) return 0;
+    memcpy(compBuf, s_compScratchBuf, (size_t)compLen);
+
+    x_freeSaveSlot(slot);
+    slot->save = compBuf;
+    slot->comp_size = (size_t)compLen;
+    slot->raw_size = rawSize;
+    slot->is_delta = isDelta;
+    return 1;
+}
+
+static void x_xorBuffers(byte* dst, const byte* a, const byte* b, size_t aLen, size_t bLen) {
+    size_t common = (aLen < bLen) ? aLen : bLen;
+    size_t i = 0;
+#ifdef __AVX2__
+    for (; i + 32 <= common; i += 32) {
+        __m256i va = _mm256_loadu_si256((const __m256i*)(a + i));
+        __m256i vb = _mm256_loadu_si256((const __m256i*)(b + i));
+        _mm256_storeu_si256((__m256i*)(dst + i), _mm256_xor_si256(va, vb));
+    }
+#endif
+    for (; i + sizeof(uint64_t) <= common; i += sizeof(uint64_t)) {
+        uint64_t va, vb, vx;
+        memcpy(&va, a + i, sizeof(uint64_t));
+        memcpy(&vb, b + i, sizeof(uint64_t));
+        vx = va ^ vb;
+        memcpy(dst + i, &vx, sizeof(uint64_t));
+    }
+    for (; i < common; ++i) {
+        dst[i] = a[i] ^ b[i];
+    }
+    if (aLen > common) {
+        memcpy(dst + common, a + common, aLen - common);
+    }
+}
+
+/* reconstruct reg->slots[targetSlot] into s_loadRawBuf
+ * works for both ram-resident and disk spilled regions (direct fseek on spilled regions) */
+static int x_reconstructRegionSlot(int regIdx, int targetSlot, byte** outRaw, size_t* outSize) {
+    if (regIdx < 0 || regIdx >= s_region_count) return 0;
+    xSaveRegion_t* reg = s_regions[regIdx];
+    if (!reg || targetSlot < 0 || targetSlot >= reg->count) return 0;
+
+    int startSlot = targetSlot;
+    while (startSlot > 0 && reg->slots[startSlot].is_delta) {
+        --startSlot;
+    }
+    if (reg->slots[startSlot].is_delta) return 0;
+
+    size_t maxRaw = 0;
+    size_t maxComp = 0;
+    int k;
+    for (k = startSlot; k <= targetSlot; ++k) {
+        if (reg->slots[k].raw_size > maxRaw) maxRaw = reg->slots[k].raw_size;
+        if (reg->slots[k].comp_size > maxComp) maxComp = reg->slots[k].comp_size;
+    }
+    if (maxRaw == 0 || maxComp == 0) return 0;
+
+    if (maxRaw > s_loadRawCap) {
+        byte* grown = (byte*)realloc(s_loadRawBuf, maxRaw);
+        if (!grown) return 0;
+        s_loadRawBuf = grown;
+        s_loadRawCap = maxRaw;
+    }
+    if (maxRaw > s_scratchXorCap) {
+        byte* grown = (byte*)realloc(s_scratchXor, maxRaw);
+        if (!grown) return 0;
+        s_scratchXor = grown;
+        s_scratchXorCap = maxRaw;
+    }
+
+    FILE* rf = NULL;
+    if (reg->on_disk) {
+        if (reg->temp_path[0] == '\0') return 0;
+        if (maxComp > s_compScratchCap) {
+            byte* grown = (byte*)realloc(s_compScratchBuf, maxComp);
+            if (!grown) return 0;
+            s_compScratchBuf = grown;
+            s_compScratchCap = maxComp;
+        }
+        rf = fopen(reg->temp_path, "rb");
+        if (!rf) return 0;
+#ifdef _WIN32
+        if (_fseeki64(rf, (__int64)reg->slots[startSlot].disk_offset, SEEK_SET) != 0) {
+            fclose(rf);
+            return 0;
+        }
+#else
+        if (fseeko(rf, (off_t)reg->slots[startSlot].disk_offset, SEEK_SET) != 0) {
+            fclose(rf);
+            return 0;
+        }
+#endif
+    }
+
+    const byte* baseComp = reg->slots[startSlot].save;
+    if (reg->on_disk) {
+        if (fread(s_compScratchBuf, 1, reg->slots[startSlot].comp_size, rf) != reg->slots[startSlot].comp_size) {
+            fclose(rf);
+            return 0;
+        }
+        baseComp = s_compScratchBuf;
+    }
+    if (!baseComp) { if (rf) fclose(rf); return 0; }
+
+    int destLen = LZ4_decompress_safe((const char*)baseComp, (char*)s_loadRawBuf,
+                                      (int)reg->slots[startSlot].comp_size, (int)reg->slots[startSlot].raw_size);
+    if (destLen != (int)reg->slots[startSlot].raw_size) {
+        if (rf) fclose(rf);
+        return 0;
+    }
+    size_t curLen = (size_t)destLen;
+
+    for (k = startSlot + 1; k <= targetSlot; ++k) {
+        const xSavepoint_t* ds = &reg->slots[k];
+        const byte* slotComp = ds->save;
+        if (reg->on_disk) {
+            if (fread(s_compScratchBuf, 1, ds->comp_size, rf) != ds->comp_size) {
+                fclose(rf);
+                return 0;
+            }
+            slotComp = s_compScratchBuf;
+        }
+        if (!slotComp) { if (rf) fclose(rf); return 0; }
+
+        int dLen = LZ4_decompress_safe((const char*)slotComp, (char*)s_scratchXor,
+                                       (int)ds->comp_size, (int)ds->raw_size);
+        if (dLen != (int)ds->raw_size) {
+            if (rf) fclose(rf);
+            return 0;
+        }
+
+        if (ds->is_delta) {
+            x_xorBuffers(s_loadRawBuf, s_scratchXor, s_loadRawBuf, ds->raw_size, curLen);
+        } else {
+            memcpy(s_loadRawBuf, s_scratchXor, ds->raw_size);
+        }
+        curLen = ds->raw_size;
+    }
+
+    if (rf) fclose(rf);
+    reg->last_use = ++s_region_lru_clock;
+    *outRaw = s_loadRawBuf;
+    *outSize = curLen;
+    return 1;
+}
+
+int x_setSavepoint(int isUserSave) {
+    int map = gamemap;
+    byte* rawBuf = NULL;
+    size_t rawSize = 0;
+
+    if ((savepoints_paused && isUserSave != 1) ||
+        gamestate != GS_LEVEL || gameaction != ga_nothing || !players[consoleplayer].mo) {
+        save_p = savebuffer = NULL;
+        return 1;
+    }
+
+    /* fine 20 tic local cache (ram only) */
+    if (isUserSave == 2) {
+        /* annex previous window if we jumped to a different tic region */
+        if (s_local_count > 0) {
+            int firstTic = s_local_slots[0].tic;
+            int lastTic  = s_local_slots[s_local_count - 1].tic;
+            if (gametic < firstTic || (gametic - lastTic) > iter_anchor_interval ||
+                s_local_slots[s_local_count - 1].map != gamemap) {
+                x_clearLocalSavepoints();
+            } else {
+                while (s_local_count > 0 && s_local_slots[s_local_count - 1].tic >= gametic) {
+                    x_freeSaveSlot(&s_local_slots[s_local_count - 1]);
+                    --s_local_count;
+                }
+            }
+        }
+        rawSize = x_serializeCurrentState(&rawBuf);
+        if (!rawBuf || rawSize == 0) return 1;
+
+        if (s_local_count >= s_local_slot_limit) {
+            int drop = (s_local_count - s_local_slot_limit) + 1;
+            int keep = s_local_count - drop;
+            int k;
+            for (k = 0; k < drop; ++k) {
+                x_freeSaveSlot(&s_local_slots[k]);
+            }
+            if (keep > 0) {
+                memmove(&s_local_slots[0], &s_local_slots[drop],
+                        sizeof(xSavepoint_t) * (size_t)keep);
+            }
+            memset(&s_local_slots[keep], 0, sizeof(xSavepoint_t) * (size_t)drop);
+            s_local_count = keep;
+        }
+
+        xSavepoint_t* sp = &s_local_slots[s_local_count];
+        memset(sp, 0, sizeof(*sp));
+        if (!x_storeCompressedSlot(sp, rawBuf, rawSize, 0)) {
+            return 1;
+        }
+        sp->tic = gametic;
+        sp->map = gamemap;
+        s_local_count++;
+        return 0;
+    }
+
+    if (map < 0)
+        map = 0;
+    else if (map >= MAXSSP)
+        map = MAXSSP - 1;
+
+    /* level-start checkpoints always live in savepoints[1..99] */
+    if (leveltime == 1 && isUserSave == 0) {
+        rawSize = x_serializeCurrentState(&rawBuf);
+        if (!rawBuf || rawSize == 0) return 1;
+
+        if (!x_storeCompressedSlot(&savepoints[map], rawBuf, rawSize, 0)) {
+            return 1;
+        }
+        savepoints[map].tic = gametic;
+        {
+            extern unsigned int x_getCurrentLmpTic(void);
+            savepoints[map].lmp_tic = (int)x_getCurrentLmpTic();
+        }
+        return 0;
+    }
+
+    /* region based intraregion xor delta + lz4 keyframes */
+    if (isUserSave == 0) {
+        if (s_region_count > 0 && s_regions[s_region_count - 1]->max_tic >= gametic) {
+            x_invalidateSavepointsFrom(gametic);
+        }
+
+        rawSize = x_serializeCurrentState(&rawBuf);
+        if (!rawBuf || rawSize == 0) return 1;
+
+        if (s_region_count == 0 || s_regions[s_region_count - 1]->count >= XDRE_REGION_SLOTS) {
+            if (s_region_count >= XDRE_MAX_REGIONS) {
+                /* drop oldest region if even 131,072 savepoints is exceeded */
+                x_freeRegion(s_regions[0]);
+                memmove(&s_regions[0], &s_regions[1], sizeof(xSaveRegion_t*) * (size_t)(s_region_count - 1));
+                s_regions[s_region_count - 1] = NULL;
+                s_region_count--;
+            }
+            xSaveRegion_t* nr = (xSaveRegion_t*)calloc(1, sizeof(xSaveRegion_t));
+            if (!nr) return 1;
+            nr->region_id = s_next_region_id++;
+            nr->min_tic = gametic;
+            nr->max_tic = gametic;
+            nr->last_use = ++s_region_lru_clock;
+            s_regions[s_region_count++] = nr;
+        }
+
+        int curRegIdx = s_region_count - 1;
+        xSaveRegion_t* reg = s_regions[curRegIdx];
+        if (reg->on_disk && !x_loadRegionFromDisk(curRegIdx)) {
+            return 1;
+        }
+        if (reg->disk_valid) {
+            x_deleteRegionTempFile(reg);
+        }
+
+        int slotIdx = reg->count;
+        int makeDelta = (slotIdx > 0 &&
+                         (slotIdx % ITER_KEYFRAME_STRIDE) != 0 &&
+                         reg->slots[slotIdx - 1].map == gamemap);
+
+        if (makeDelta && (s_iterPrevReg != curRegIdx || s_iterPrevSlot != slotIdx - 1)) {
+            byte* prevPtr = NULL;
+            size_t prevLen = 0;
+            if (x_reconstructRegionSlot(curRegIdx, slotIdx - 1, &prevPtr, &prevLen) && prevPtr && prevLen > 0) {
+                if (prevLen > s_iterPrevRawCap) {
+                    byte* grown = (byte*)realloc(s_iterPrevRaw, prevLen);
+                    if (grown) { s_iterPrevRaw = grown; s_iterPrevRawCap = prevLen; }
+                }
+                if (s_iterPrevRaw && s_iterPrevRawCap >= prevLen) {
+                    memcpy(s_iterPrevRaw, prevPtr, prevLen);
+                    s_iterPrevRawSize = prevLen;
+                    s_iterPrevReg = curRegIdx;
+                    s_iterPrevSlot = slotIdx - 1;
+                } else {
+                    makeDelta = 0;
+                }
+            } else {
+                makeDelta = 0;
+            }
+        }
+
+        const byte* compressSrc = rawBuf;
+        int isDelta = 0;
+        if (makeDelta && s_iterPrevRaw && s_iterPrevRawSize > 0) {
+            if (rawSize > s_scratchXorCap) {
+                byte* grown = (byte*)realloc(s_scratchXor, rawSize);
+                if (grown) { s_scratchXor = grown; s_scratchXorCap = rawSize; }
+            }
+            if (s_scratchXor && s_scratchXorCap >= rawSize) {
+                x_xorBuffers(s_scratchXor, rawBuf, s_iterPrevRaw, rawSize, s_iterPrevRawSize);
+                compressSrc = s_scratchXor;
+                isDelta = 1;
+            }
+        }
+
+        xSavepoint_t* sp = &reg->slots[slotIdx];
+        memset(sp, 0, sizeof(*sp));
+        if (!x_storeCompressedSlot(sp, compressSrc, rawSize, isDelta)) {
+            return 1;
+        }
+        sp->tic = gametic;
+        sp->map = gamemap;
+        reg->count++;
+        reg->max_tic = gametic;
+        reg->comp_bytes += sp->comp_size;
+        reg->last_use = ++s_region_lru_clock;
+        s_resident_bytes += sp->comp_size;
+
+        if (rawSize > s_iterPrevRawCap) {
+            byte* grown = (byte*)realloc(s_iterPrevRaw, rawSize);
+            if (grown) { s_iterPrevRaw = grown; s_iterPrevRawCap = rawSize; }
+        }
+        if (s_iterPrevRaw && s_iterPrevRawCap >= rawSize) {
+            memcpy(s_iterPrevRaw, rawBuf, rawSize);
+            s_iterPrevRawSize = rawSize;
+            s_iterPrevReg = curRegIdx;
+            s_iterPrevSlot = slotIdx;
+        }
+
+        if (s_resident_bytes > XDRE_SAVE_RAM_BUDGET) {
+            x_enforceRamBudget(curRegIdx);
+        }
+        return 0;
+    }
+
+    /* standard single-slot user / auto savepoint in savepoints[0] */
+    rawSize = x_serializeCurrentState(&rawBuf);
+    if (!rawBuf || rawSize == 0) return 1;
+
+    if (!x_storeCompressedSlot(&savepoints[0], rawBuf, rawSize, 0)) {
+        return 1;
+    }
+    savepoints[0].tic = gametic;
     return 0;
 }
 
 int x_loadSavepoint(int dest) {
     int i;
     int map;
+    int regIdx = -1, slotIdx = -1;
+    int useIter = 0;
+    int loadedTic = 0;
+    byte* rawBuf = NULL;
+    size_t rawSize = 0;
     byte *src;
     int saved_idmus;
     int tic_diff;
     dboolean saved_playeringame[MAX_MAXPLAYERS];
 
     map = x_getSavepointIndex(dest);
-    if (map < 0 || map >= MAXSSP || !savepoints[map].save) {
-        save_p = savebuffer = NULL;
-        return 1;
+    int hasIter  = x_findBestIterSavepoint(dest, &regIdx, &slotIdx);
+    int localIdx = x_findBestLocalSavepoint(dest);
+
+    int mapTic   = (map >= 0 && savepoints[map].save) ? savepoints[map].tic : -1;
+    int iterTic  = hasIter ? s_regions[regIdx]->slots[slotIdx].tic : -1;
+    int localTic = (localIdx >= 0 && s_local_slots[localIdx].save) ? s_local_slots[localIdx].tic : -1;
+
+    if (localTic >= iterTic && localTic >= mapTic && localIdx >= 0) {
+        const xSavepoint_t* lsp = &s_local_slots[localIdx];
+        if (lsp->raw_size > s_loadRawCap) {
+            byte* grown = (byte*)realloc(s_loadRawBuf, lsp->raw_size);
+            if (grown) { s_loadRawBuf = grown; s_loadRawCap = lsp->raw_size; }
+        }
+        if (s_loadRawBuf && s_loadRawCap >= lsp->raw_size) {
+            int destLen = LZ4_decompress_safe((const char*)lsp->save, (char*)s_loadRawBuf,
+                                              (int)lsp->comp_size, (int)lsp->raw_size);
+            if (destLen == (int)lsp->raw_size) {
+                useIter = 1;
+                loadedTic = localTic;
+                rawBuf = s_loadRawBuf;
+                rawSize = (size_t)destLen;
+            }
+        }
     }
 
-    /* read params from savebuffer header */
-    src = savepoints[map].save;
+    if (!useIter && iterTic >= mapTic && hasIter) {
+        if (x_reconstructRegionSlot(regIdx, slotIdx, &rawBuf, &rawSize) &&
+            rawBuf && rawSize > 0) {
+            useIter = 1;
+            loadedTic = iterTic;
+        }
+    }
 
-    gametic = savepoints[map].tic;
+    if (!useIter) {
+        if (map < 0 || map >= MAXSSP || !savepoints[map].save) {
+            save_p = savebuffer = NULL;
+            return 1;
+        }
+        loadedTic = savepoints[map].tic;
+        if (s_cachedMapSlot == map && s_cachedMapTic == loadedTic &&
+            s_loadRawBuf && s_loadRawCap >= savepoints[map].raw_size) {
+            rawBuf = s_loadRawBuf;
+            rawSize = savepoints[map].raw_size;
+        } else {
+            if (savepoints[map].raw_size > s_loadRawCap) {
+                byte* grown = (byte*)realloc(s_loadRawBuf, savepoints[map].raw_size);
+                if (!grown) {
+                    save_p = savebuffer = NULL;
+                    return 1;
+                }
+                s_loadRawBuf = grown;
+                s_loadRawCap = savepoints[map].raw_size;
+            }
+            int destLen = LZ4_decompress_safe((const char*)savepoints[map].save, (char*)s_loadRawBuf,
+                                              (int)savepoints[map].comp_size, (int)savepoints[map].raw_size);
+            if (destLen != (int)savepoints[map].raw_size) {
+                s_cachedMapSlot = -1;
+                s_cachedMapTic = 0;
+                save_p = savebuffer = NULL;
+                return 1;
+            }
+            s_cachedMapSlot = map;
+            s_cachedMapTic = loadedTic;
+            rawBuf = s_loadRawBuf;
+            rawSize = (size_t)destLen;
+        }
+    } else {
+        s_cachedMapSlot = -1;
+        s_cachedMapTic = 0;
+    }
+
+    /* read params from reconstructed savebuffer header */
+    src = rawBuf;
+
+    int prev_compat  = compatibility_level;
+    int prev_skill   = gameskill;
+    int prev_episode = gameepisode;
+    int prev_map     = gamemap;
+    dboolean prev_netgame = netgame;
+    int prev_deathmatch   = deathmatch;
+    dboolean same_level_loaded = (sectors != NULL && lines != NULL);
+
+    gametic = loadedTic;
     gameaction = ga_nothing;
 
     compatibility_level = *src++;
@@ -711,13 +1887,23 @@ int x_loadSavepoint(int dest) {
     gameepisode = *src++;
     gamemap     = *src++;
 
-    /* read 4 players in game */
+    /* read 4 players in game + multiplayer flags */
     for (i = 0; i < 4; ++i) {
         saved_playeringame[i] = *src++;
     }
     for (i = 4; i < g_maxplayers; ++i) {
         saved_playeringame[i] = 0;
     }
+    dboolean saved_netgame = (*src++ != 0);
+    int saved_deathmatch   = *src++;
+
+    same_level_loaded = same_level_loaded &&
+        (prev_compat == compatibility_level &&
+         prev_skill == gameskill &&
+         prev_episode == gameepisode &&
+         prev_map == gamemap &&
+         prev_netgame == saved_netgame &&
+         prev_deathmatch == saved_deathmatch);
 
     saved_idmus = *src++;
     if (saved_idmus == 0 || saved_idmus == 255)
@@ -726,33 +1912,47 @@ int x_loadSavepoint(int dest) {
     src = (byte *)G_ReadOptions(src);
     G_XDRE_SetDemoOptions(nomonsters, respawnparm, fastparm);
 
-    /* init level state */
-    idmusnum = -1;
-    G_InitNew(gameskill, gameepisode, gamemap, false);
-	
-	/* enforce ldre longtics */
+    /* restore player mask and netgame before G_InitNew so P_SetupLevel spawns the right players */
+    for (i = 0; i < g_maxplayers; ++i) {
+        playeringame[i] = saved_playeringame[i];
+    }
+    netgame = saved_netgame;
+    deathmatch = saved_deathmatch;
+
+    /* only reload static level geometry from wad when crossing maps;
+     * within the same map, P_UnArchiveWorld + P_UnArchiveThinkers restore all dynamic state directly */
+    if (!same_level_loaded) {
+        idmusnum = -1;
+        G_InitNew(gameskill, gameepisode, gamemap, false);
+    } else {
+        P_RemoveAllActiveCeilings();
+        P_RemoveAllActivePlats();
+        memset(buttonlist, 0, sizeof(buttonlist));
+    }
+
+    /* enforce ldre longtics */
     if (usedHeader) {
         longtics = x_longtics;
     }
 
-     /* g_initnew resets playeringame to 0. we must restore
-     * the active player mask before calling p_unarchiveplayers or
-     * we'll get savepoint desync across players */
+    /* restore active player mask again before P_UnArchivePlayers */
     for (i = 0; i < g_maxplayers; ++i) {
         playeringame[i] = saved_playeringame[i];
     }
+    netgame = saved_netgame;
+    deathmatch = saved_deathmatch;
 
     /* neutralize screen wipe */
     wipegamestate = GS_LEVEL;
 
-    /* restore music */
-    if (saved_idmus != -1) {
+    /* restore music only on level change */
+    if (!same_level_loaded && saved_idmus != -1) {
         idmusnum = saved_idmus;
         S_ChangeMusic(idmusnum, 1);
     }
 
     /* attach buffer w size */
-    P_SetSaveBuffer(savepoints[map].save, savepoints[map].size);
+    P_SetSaveBuffer(rawBuf, (int)rawSize);
     save_p = src;
 
     memcpy(&leveltime, save_p, sizeof(leveltime));
@@ -791,13 +1991,15 @@ int x_loadSavepoint(int dest) {
         }
     }
 
+    dsda_InitMessenger();
+    x_syncPrevPlayerPos();
     R_ActivateSectorInterpolations();
     R_SmoothPlaying_Reset(NULL);
 
     RecalculateDrawnSubsectors();
 
     if (*save_p != 0xe6) {
-        I_Error("x_loadSavepoint: Corrupt savepoint buffer on map %d (found 0x%02x, expected 0xe6)", map, *save_p);
+        I_Error("x_loadSavepoint: Corrupt savepoint buffer (found 0x%02x, expected 0xe6)", *save_p);
     }
 
     if (setsizeneeded)
@@ -881,6 +2083,18 @@ void x_resetTelemetryTicCounters(void) {
     ldre_pre_slide_momy = 0;
 }
 
+void x_syncPrevPlayerPos(void) {
+    int i;
+    if (gamestate != GS_LEVEL) return;
+    for (i = 0; i < 4; ++i) {
+        if (playeringame[i] && players[i].mo) {
+            players[i].mo->PrevX = players[i].mo->x;
+            players[i].mo->PrevY = players[i].mo->y;
+            players[i].mo->PrevZ = players[i].mo->z;
+        }
+    }
+}
+
 void x_getTelemetrySample(xTelemetrySample_t *out) {
     mobj_t *mo;
     if (!out) return;
@@ -951,7 +2165,10 @@ int x_buildSimMapSnapshot(xSimMapOwner_t* owner) {
         for (i = 0; i < numsectors; ++i) {
             owner->s_buf[i].floorheight   = sectors[i].floorheight;
             owner->s_buf[i].ceilingheight = sectors[i].ceilingheight;
+            owner->s_buf[i].friction      = sectors[i].friction;
+            owner->s_buf[i].movefactor    = sectors[i].movefactor;
             owner->s_buf[i].special       = sectors[i].special;
+            owner->s_buf[i].has_friction  = (sectors[i].flags & SECF_FRICTION) ? 1 : 0;
         }
         owner->snap.sectors = owner->s_buf;
         owner->snap.num_sectors = numsectors;
@@ -1086,6 +2303,24 @@ int x_buildSimMapSnapshot(xSimMapOwner_t* owner) {
     /* lookup tables */
     owner->snap.finesine   = (const int32_t*)finesine;
     owner->snap.tantoangle = (const uint32_t*)tantoangle;
+
+    /* complevel physics flags (0 = vanilla cl2/3/4) */
+    owner->snap.compat_flags = SIM_COMPAT_NONE;
+    if (!demo_compatibility) {
+        owner->snap.compat_flags |= SIM_COMPAT_SLIDE_ANGLE_FIX;
+    }
+    if (!comp[comp_moveblock]) {
+        owner->snap.compat_flags |= SIM_COMPAT_NEG_HALFSTEP;
+    }
+    if (mbf_features) {
+        owner->snap.compat_flags |= SIM_COMPAT_UNSTUCK;
+    }
+    if (variable_friction && !compatibility) {
+        owner->snap.compat_flags |= SIM_COMPAT_VAR_FRICTION;
+    }
+    if ((!demo_compatibility && !mbf21) || (mbf21 && skipblstart)) {
+        owner->snap.compat_flags |= SIM_COMPAT_SKIP_BLSTART;
+    }
 
     return 1;
 

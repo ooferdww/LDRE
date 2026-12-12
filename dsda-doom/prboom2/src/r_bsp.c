@@ -239,7 +239,13 @@ sector_t *R_FakeFlat(sector_t *sec, sector_t *tempsec,
   if (sec->heightsec != -1)
   {
     const sector_t *s = &sectors[sec->heightsec];
-    int heightsec = viewplayer->mo->subsector->sector->heightsec;
+#ifdef XDRE
+    int heightsec = (viewplayer && viewplayer->mo && viewplayer->mo->subsector)
+                    ? viewplayer->mo->subsector->sector->heightsec
+                    : -1;
+#else
+	int heightsec = viewplayer->mo->subsector->sector->heightsec;
+#endif
     int underwater = heightsec!=-1 && viewz<=sectors[heightsec].floorheight;
 
     // Replace sector being drawn, with a copy to be hacked

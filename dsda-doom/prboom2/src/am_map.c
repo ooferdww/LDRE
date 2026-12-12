@@ -3065,13 +3065,49 @@ static void AM_drawCrosshair(int color)
   V_DrawLine(&line, color);
 }
 
+amlinetrace_t amlinetraces[MAXAMLINETRACES] = {0};
+unsigned int start_amlinetrace = 0;
+unsigned int num_amlinetrace = 0;
+
+amlinetrace_t *AM_addLineTrace(void)
+{
+  unsigned int next;
+  if (num_amlinetrace == MAXAMLINETRACES)
+  {
+    // max reached, displace earliest trace
+    next = start_amlinetrace;
+    start_amlinetrace = (start_amlinetrace + 1) % MAXAMLINETRACES;
+  }
+  else
+  {
+    // expand to next free spot
+    next = (start_amlinetrace + num_amlinetrace) % MAXAMLINETRACES;
+    num_amlinetrace++;
+  }
+  return amlinetraces + next;
+}
+
 static void AM_drawLineTraces(void)
 {
-  for (unsigned short i = 0; i < NUMAMLINETRACES; i++)
+  unsigned int i = 0;
+  while (i < num_amlinetrace)
   {
-    amlinetrace_t *p = &amlinetraces[(cur_amlinetrace + i) % NUMAMLINETRACES];
+    amlinetrace_t *p = &amlinetraces[(start_amlinetrace + i) % MAXAMLINETRACES];
     int fade = (leveltime - p->when) << 1;
-    if (fade < 24 && (p->x1 != p->x2 || p->y1 != p->y2))
+
+    if (fade < 0 || fade >= 24)
+    {
+      if (i == 0)
+      {
+        start_amlinetrace = (start_amlinetrace + 1) % MAXAMLINETRACES;
+        num_amlinetrace--;
+        continue;
+      }
+      i++;
+      continue;
+    }
+
+    if (p->x1 != p->x2 || p->y1 != p->y2)
     {
       int color;
       mline_t pathline = {
@@ -3092,6 +3128,7 @@ static void AM_drawLineTraces(void)
       color = leveltime <= p->when + 1 ? 176 : 78 + fade;
       AM_drawMline(&pathline, color);
     }
+    i++;
   }
 }
 

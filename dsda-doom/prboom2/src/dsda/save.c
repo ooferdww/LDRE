@@ -34,6 +34,7 @@
 #include "dsda/music.h"
 #include "dsda/options.h"
 #include "dsda/settings.h"
+#include "dsda/skill_info.h"
 
 #include "hexen/sv_save.h"
 
@@ -144,6 +145,34 @@ static void dsda_UnArchiveContext(void) {
   true_basetic = gametic - true_logictic_value;
 }
 
+static skill_info_t saved_custom_skill;
+
+static void dsda_ArchiveCustomSkill(void)
+{
+  if (!customskill || !skill_infos || num_skills <= 0 || gameskill != (num_skills - 1))
+    return;
+
+  saved_custom_skill = skill_infos[num_skills - 1];
+  saved_custom_skill.name = NULL;
+  saved_custom_skill.pic_name = NULL;
+  saved_custom_skill.must_confirm = NULL;
+
+  P_SAVE_X(saved_custom_skill);
+}
+
+static void dsda_UnArchiveCustomSkill(void)
+{
+  if (!customskill || !skill_infos || num_skills <= 0 || gameskill != (num_skills - 1))
+    return;
+
+  P_LOAD_X(saved_custom_skill);
+
+  saved_custom_skill.name = "Custom Skill";
+  saved_custom_skill.pic_name = NULL;
+  saved_custom_skill.must_confirm = NULL;
+  skill_infos[num_skills - 1] = saved_custom_skill;
+}
+
 static int saved_pistolstart;
 static int saved_respawnparm;
 static int saved_fastparm;
@@ -230,6 +259,7 @@ void dsda_ArchiveAll(void) {
 
   dsda_ArchiveHexenStats();
   dsda_ArchiveGameModifiers();
+  dsda_ArchiveCustomSkill();
   dsda_ArchiveInternal();
 }
 
@@ -252,6 +282,7 @@ void dsda_UnArchiveAll(void) {
 
   dsda_UnArchiveHexenStats();
   dsda_UnArchiveGameModifiers();
+  dsda_UnArchiveCustomSkill();
   dsda_UnArchiveInternal();
 }
 

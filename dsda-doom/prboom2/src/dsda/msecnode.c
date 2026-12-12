@@ -213,9 +213,16 @@ void dsda_UnArchiveMSecNodes(mobj_t** mobj_p, int mobj_count) {
 
       dsda_UnArchiveMSecNodeMobj(msecnode, mobj_p, mobj_count);
 
+#ifdef XDRE
+      // temporarily chain onto m_thing->touching_sectorlist for O(1) lookup below
+      msecnode->m_tprev = NULL;
+      msecnode->m_tnext = msecnode->m_thing->touching_sectorlist;
+      msecnode->m_thing->touching_sectorlist = msecnode;
+#else
       // This will be filled in below
       msecnode->m_tprev = NULL;
       msecnode->m_tnext = NULL;
+#endif
 
       // Hook into the chain
       msecnode->m_sprev = msecnode_prev;
@@ -237,6 +244,9 @@ void dsda_UnArchiveMSecNodes(mobj_t** mobj_p, int mobj_count) {
     //   so we cannot trust the existing chain length
     P_LOAD_X(count);
 
+#ifdef XDRE
+    msecnode_t *pool = mobj->touching_sectorlist;
+#endif
     mobj->touching_sectorlist = NULL;
     msecnode_prev = NULL;
     msecnode_next = &mobj->touching_sectorlist;
@@ -247,6 +257,21 @@ void dsda_UnArchiveMSecNodes(mobj_t** mobj_p, int mobj_count) {
       // The sector msecnodes were rewritten above,
       //   so we need to find the actual msecnode match (sector, thing)
       found = false;
+#ifdef XDRE
+      {
+        sector_t *target_sec = &sectors[sector_i];
+        msecnode_t **pp = &pool;
+        while (*pp) {
+          if ((*pp)->m_sector == target_sec) {
+            msecnode = *pp;
+            *pp = msecnode->m_tnext;
+            found = true;
+            break;
+          }
+          pp = &(*pp)->m_tnext;
+        }
+      }
+#else
       msecnode = sectors[sector_i].touching_thinglist;
       while (msecnode) {
         if (msecnode->m_thing == mobj) {
@@ -256,6 +281,7 @@ void dsda_UnArchiveMSecNodes(mobj_t** mobj_p, int mobj_count) {
 
         msecnode = msecnode->m_snext;
       }
+#endif
 
       if (!found)
         I_Error("dsda_UnArchiveMSecNodes: mobj missing in sector msecnodes!\n");

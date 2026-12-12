@@ -3208,7 +3208,9 @@ dboolean P_CheckSector(sector_t* sector, int crunch)
 }
 
 
+#ifndef XDRE
 #define USE_BLOCK_MEMORY_ALLOCATOR
+#endif
 #ifdef USE_BLOCK_MEMORY_ALLOCATOR
 // CPhipps -
 // Use block memory allocator here

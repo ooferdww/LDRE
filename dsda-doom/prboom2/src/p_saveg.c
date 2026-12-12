@@ -44,6 +44,8 @@
 #include "p_enemy.h"
 #include "lprintf.h"
 #include "s_advsound.h"
+#include "s_sound.h"
+#include "p_map.h"
 #include "e6y.h"//e6y
 
 #include "hexen/a_action.h"
@@ -1238,6 +1240,32 @@ void P_UnArchiveThinkers(void) {
   P_LOAD_X(brain);
 
   // remove all the current thinkers
+#ifdef XDRE
+  for (th = thinkercap.next; th != &thinkercap; )
+  {
+    thinker_t *next = th->next;
+    if (P_IsMobjThinker(th))
+    {
+      mobj_t *mo = (mobj_t *) th;
+      if (th->function != P_RemoveThinkerDelayed)
+      {
+        P_UnsetThingPosition(mo);
+        if (sector_list)
+        {
+          P_DelSeclist(sector_list);
+          sector_list = NULL;
+        }
+        S_UnlinkSound(mo);
+      }
+      mo->target = NULL;
+      mo->tracer = NULL;
+      mo->lastenemy = NULL;
+      th->references = 0;
+    }
+    Z_Free(th);
+    th = next;
+  }
+#else
   for (th = thinkercap.next; th != &thinkercap; )
   {
     thinker_t *next = th->next;
@@ -1250,10 +1278,8 @@ void P_UnArchiveThinkers(void) {
       Z_Free (th);
     th = next;
   }
-
-#ifdef XDRE
-  P_FreeSecNodeList();
 #endif
+
   P_InitThinkers ();
 
   // killough 2/14/98: count number of thinkers by skipping through them
@@ -1728,12 +1754,32 @@ void P_UnArchiveThinkers(void) {
             mobj->tranmap = dsda_TranMap(dsda_FloatToPercent(mobj->alpha));
           else
             mobj->tranmap = NULL;
-
+		
+#ifdef XDRE
+          {
+            subsector_t *ss = mobj->subsector = R_PointInSubsector(mobj->x, mobj->y);
+            mobj->touching_sectorlist = NULL;
+            if (!(mobj->flags & MF_NOSECTOR))
+            {
+              mobj_t **link = &ss->sector->thinglist;
+              mobj_t *snext = *link;
+              if ((mobj->snext = snext))
+                snext->sprev = &mobj->snext;
+              mobj->sprev = link;
+              *link = mobj;
+            }
+            if (mobj->type == MT_TELEPORTMAN)
+            {
+              P_ResetTeleptFromSector(ss->sector->iSectorID);
+            }
+          }
+#else
           P_SetThingPosition (mobj);
 
           // Wipe blocklist pointers again as P_SetThingPosition may have changed them.
           mobj->bprev = NULL;
           mobj->bnext = NULL;
+#endif
 
           // killough 2/28/98:
           // Fix for falling down into a wall after savegame loaded:

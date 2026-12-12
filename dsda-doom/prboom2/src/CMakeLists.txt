@@ -540,7 +540,7 @@ function(dsda_apply_release_opts target_name)
         if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" OR CMAKE_C_COMPILER_ID MATCHES "Clang")
             target_compile_options(${target_name} PRIVATE
                 $<$<COMPILE_LANGUAGE:C,CXX>:
-                    $<$<NOT:$<CONFIG:Debug>>:/O2 /Gw /Gy>
+                    $<$<NOT:$<CONFIG:Debug>>:/O2 /Oi /Ot /Gw /Gy /clang:-fno-math-errno>
                     ${LDRE_ARCH_FLAGS}
                     /clang:-fno-strict-aliasing
                     /clang:-fwrapv
@@ -549,7 +549,7 @@ function(dsda_apply_release_opts target_name)
         else()
             target_compile_options(${target_name} PRIVATE
                 $<$<COMPILE_LANGUAGE:C,CXX>:
-                    $<$<NOT:$<CONFIG:Debug>>:/O2 /Gw /Gy>
+                    $<$<NOT:$<CONFIG:Debug>>:/O2 /Oi /Ot /Gw /Gy>
                     ${LDRE_ARCH_FLAGS}
                 >
             )
@@ -557,7 +557,7 @@ function(dsda_apply_release_opts target_name)
     else()
         target_compile_options(${target_name} PRIVATE
             $<$<COMPILE_LANGUAGE:C,CXX>:
-                $<$<NOT:$<CONFIG:Debug>>:-O2 -ftree-vectorize -fomit-frame-pointer>
+                $<$<NOT:$<CONFIG:Debug>>:-O3 -fno-math-errno -fomit-frame-pointer>
                 ${LDRE_ARCH_FLAGS}
                 -fno-strict-aliasing
                 -fwrapv

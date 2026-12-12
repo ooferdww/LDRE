@@ -1,42 +1,66 @@
 cmake_minimum_required(VERSION 3.20)
 project(xdre C CXX)
 
-# opengl for windows only, sdl2 for all other platforms
 find_package(SDL2 REQUIRED)
-if(WIN32)
-    find_package(OpenGL REQUIRED)
-endif()
+find_package(lz4 CONFIG QUIET)
 
 set(XDRE_SOURCES
-    # LDRE
-    src/mainStuff.cpp
-    src/MainWindow.cpp
-    src/xdre.cpp
+    # ldre core
+    src/ldre.cpp
     src/ldre_c.c
     src/dsda_compat.c
     src/sim_move.c
     src/sim_wallrun.c
+	
+	# ldre ui
+	src/ui/ldre_uiloop.cpp
+    src/ui/ldre_mainwindow.cpp
+	src/ui/ldre_options.cpp
+	src/ui/ldre_controls.cpp
+	src/ui/ldre_headereditor.cpp
+	src/ui/ldre_fastbrute.cpp
+	src/ui/ldre_fullbrute.cpp
+	src/ui/ldre_diagonalsearch.cpp
+	src/ui/ldre_segment.cpp
 
-    # ImGui core
-    imgui/imgui.cpp
-    imgui/imgui_draw.cpp
-    imgui/imgui_tables.cpp
-    imgui/imgui_widgets.cpp
-
-    # ImGui SDL2 backend
-    imgui/backends/imgui_impl_sdl2.cpp
+    # lynxUI core and embedded fonts
+    lynxui/src/lynxui_draw.cpp
+    lynxui/src/lynxui_window.cpp
+    lynxui/src/lynxui_filebrowser.cpp
+    "${CMAKE_CURRENT_BINARY_DIR}/generated/lynxui_embedded_fonts.cpp"
 )
 
-# opengl backend for windows, sdl2 for other platforms
+file(GLOB LYNXUI_TTF_FILES "${CMAKE_CURRENT_SOURCE_DIR}/lynxui/assets/fonts/open-sans/*.ttf")
+add_custom_command(
+    OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/generated/lynxui_embedded_fonts.cpp"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/generated"
+    COMMAND ${CMAKE_COMMAND}
+        "-DFONT_DIR=${CMAKE_CURRENT_SOURCE_DIR}/lynxui/assets/fonts/open-sans"
+        "-DOUT_CPP=${CMAKE_CURRENT_BINARY_DIR}/generated/lynxui_embedded_fonts.cpp"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/lynxui/gen_fonts.cmake"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/lynxui/gen_fonts.cmake" ${LYNXUI_TTF_FILES}
+    COMMENT "Embedding Open Sans TTF fonts into lynxUI"
+)
+
 if(WIN32)
-    list(APPEND XDRE_SOURCES imgui/backends/imgui_impl_opengl3.cpp)
+    list(APPEND XDRE_SOURCES lynxui/src/lynxui_win32.cpp)
 else()
-    list(APPEND XDRE_SOURCES imgui/backends/imgui_impl_sdlrenderer2.cpp)
+    find_package(X11 REQUIRED)
+    find_package(Freetype REQUIRED)
+    list(APPEND XDRE_SOURCES lynxui/src/lynxui_x11.cpp)
 endif()
 
 add_executable(xdre
     ${XDRE_SOURCES}
 )
+
+if(TARGET lz4::lz4)
+    set(XDRE_LZ4_TARGET lz4::lz4)
+else()
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(LZ4 REQUIRED IMPORTED_TARGET liblz4)
+    set(XDRE_LZ4_TARGET PkgConfig::LZ4)
+endif()
 
 # resolve sdl2 static target without causing build issue on gnu
 if(MSVC)
@@ -80,8 +104,7 @@ list(REMOVE_DUPLICATES XDRE_EXPANDED_SDL_INCS)
 
 target_include_directories(xdre PRIVATE
     src
-    imgui
-    imgui/backends
+    lynxui/include
     ${XDRE_EXPANDED_SDL_INCS}
     ${CMAKE_CURRENT_SOURCE_DIR}/../dsda-doom/prboom2/src
     ${CMAKE_CURRENT_BINARY_DIR}/../dsda-doom/build-config
@@ -89,7 +112,7 @@ target_include_directories(xdre PRIVATE
 
 target_compile_definitions(xdre PRIVATE
     XDRE=1
-    PACKAGE_STRING="LDRE beta v0.7"
+    PACKAGE_STRING="LDRE beta v0.8"
     HAVE_CONFIG_H
 )
 
@@ -139,7 +162,7 @@ endif()
 if(MSVC)
     target_compile_definitions(xdre PRIVATE _CRT_SECURE_NO_WARNINGS)
     target_compile_options(xdre PRIVATE
-        $<$<NOT:$<CONFIG:Debug>>:/O2 /Gw /Gy>
+        $<$<NOT:$<CONFIG:Debug>>:/O2 /Oi /Ot /Gw /Gy>
         ${LDRE_ARCH_FLAGS}
         /W3
         /wd4996
@@ -147,6 +170,7 @@ if(MSVC)
     )
     if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
         target_compile_options(xdre PRIVATE
+            $<$<NOT:$<CONFIG:Debug>>:/clang:-fno-math-errno>
             /clang:-fno-strict-aliasing
             /clang:-fwrapv
             /clang:-Wno-unused-parameter
@@ -161,7 +185,7 @@ else()
     )
     target_compile_options(xdre PRIVATE
         $<$<COMPILE_LANGUAGE:C,CXX>:
-            $<$<NOT:$<CONFIG:Debug>>:-O2 -ftree-vectorize -fomit-frame-pointer>
+            $<$<NOT:$<CONFIG:Debug>>:-O3 -fno-math-errno -fomit-frame-pointer>
             -g
             ${LDRE_ARCH_FLAGS}
             -fstack-protector-strong
@@ -200,18 +224,22 @@ endif()
 target_link_libraries(xdre PRIVATE
     dsda-doom-core-xdre
     ${XDRE_SDL2_TARGET}
+    ${XDRE_LZ4_TARGET}
     ${XDRE_OPENMP_LIBS}
 )
 
 if(WIN32)
     target_link_libraries(xdre PRIVATE
-        OpenGL::GL
+        user32
+        gdi32
         ws2_32
         winmm
         imm32
         comdlg32
         version
         setupapi
+        shell32
+        ole32
     )
     if(MSVC)
         set_target_properties(xdre PROPERTIES LINK_FLAGS "/SUBSYSTEM:CONSOLE /OPT:REF /OPT:ICF")
@@ -228,6 +256,11 @@ if(WIN32)
             COMMENT "Copying libomp.dll to xdre target directory"
         )
     endif()
+else()
+    target_link_libraries(xdre PRIVATE
+        X11::X11
+        Freetype::Freetype
+    )
 endif()
 
 # build and copy standalone dsda-doom executable alongside xdre for brute forcing
