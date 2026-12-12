@@ -1,11 +1,8 @@
 # LDRE
-A highly work in progress demo editor for classic Doom games, used primarily for creating tool-assisted speedruns of the games.
+A work in progress demo editor for classic Doom games, used primarily for creating tool-assisted speedruns of the games.
 
 ## Linux support
 
-* Linux support is work in progress and needs more testing, but you should be able to build a demo.
-* Brute force can be faster on Linux compared to Windows due to bad thread scheduling on Windows.
-* Linux uses a software-rendered GUI instead of the OpenGL GUI available in Windows, it's not a big issue and will be looked into later.
 * Binaries are currently unavailable for Linux until I set up AppImages so you'll need to compile it yourself.
 
 ## Compiling instructions
